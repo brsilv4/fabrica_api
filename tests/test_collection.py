@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -17,6 +18,7 @@ from fabrica_api.collection import (
     fetch_and_record_histories,
     fetch_history_round,
     histories_to_fetch,
+    refresh_histories,
     refresh_stablecoins,
     refresh_top_markets,
 )
@@ -1063,3 +1065,197 @@ async def test_a_second_round_at_the_same_time_makes_no_request() -> None:
     await run_round(state, charts)
 
     assert charts.asked == []
+
+
+async def settle() -> None:
+    """Cede o controle até as tarefas prontas avançarem; não espera tempo."""
+    for _ in range(100):
+        await asyncio.sleep(0)
+
+
+async def cancel(task: asyncio.Task[None]) -> None:
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def start_histories(
+    client: httpx2.AsyncClient,
+    wake_up: asyncio.Event,
+    state: CollectionState,
+    excluded_ids: frozenset[str] = frozenset(),
+) -> asyncio.Task[None]:
+    return asyncio.create_task(
+        refresh_histories(
+            state,
+            client,
+            KEY,
+            lambda: NOW,
+            FakeSleep(),
+            excluded_ids,
+            wake_up,
+        )
+    )
+
+
+class FakeRound:
+    """No lugar da rodada: cada uma só termina quando o teste libera."""
+
+    def __init__(self, first_error: Exception | None = None) -> None:
+        self.first_error = first_error
+        self.started = 0
+        self.running = 0
+        self.most_running = 0
+        self.release = asyncio.Semaphore(0)
+
+    async def __call__(self, *args: object) -> None:
+        self.started += 1
+        if self.started == 1 and self.first_error is not None:
+            raise self.first_error
+        self.running += 1
+        self.most_running = max(self.most_running, self.running)
+        try:
+            await self.release.acquire()
+        finally:
+            self.running -= 1
+
+
+def fake_round(
+    monkeypatch: pytest.MonkeyPatch, first_error: Exception | None = None
+) -> FakeRound:
+    fake = FakeRound(first_error)
+    monkeypatch.setattr("fabrica_api.collection.fetch_history_round", fake)
+    return fake
+
+
+@pytest.mark.anyio
+async def test_without_a_notice_the_histories_loop_stays_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    charts = TodayCharts()
+    state = state_for_round(["ethereum"])
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(charts)) as client:
+        task = start_histories(client, asyncio.Event(), state)
+        await settle()
+
+        assert charts.asked == []
+        assert not task.done()
+        await cancel(task)
+
+    rounds = fake_round(monkeypatch)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(charts)) as client:
+        task = start_histories(client, asyncio.Event(), state)
+        await settle()
+
+        assert rounds.started == 0
+        await cancel(task)
+
+
+@pytest.mark.anyio
+async def test_a_notice_already_given_fetches_the_histories() -> None:
+    state = state_for_round(["ethereum", "wrapped", "solana"])
+    charts, wake_up = TodayCharts(), asyncio.Event()
+    wake_up.set()
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(charts)) as client:
+        task = start_histories(client, wake_up, state, frozenset({"wrapped"}))
+        await settle()
+
+        assert charts.asked == THREE
+        assert list(state.histories) == THREE
+        assert not wake_up.is_set()
+        await cancel(task)
+        assert not client.is_closed
+
+
+@pytest.mark.anyio
+async def test_notices_during_a_round_cause_exactly_one_more(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rounds, wake_up = fake_round(monkeypatch), asyncio.Event()
+    wake_up.set()
+
+    async with httpx2.AsyncClient() as client:
+        task = start_histories(client, wake_up, CollectionState())
+        await settle()
+        for _ in range(3):
+            wake_up.set()
+            await settle()
+
+        assert rounds.started == 1
+
+        rounds.release.release()
+        await settle()
+        assert rounds.started == 2
+
+        rounds.release.release()
+        await settle()
+        assert rounds.started == 2
+        assert rounds.most_running == 1
+
+        # Com o laço parado, um aviso novo provoca outra rodada.
+        wake_up.set()
+        await settle()
+        assert rounds.started == 3
+        await cancel(task)
+
+
+@pytest.mark.anyio
+async def test_a_failed_round_is_logged_safely_and_the_loop_goes_on(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    error = RuntimeError(f"detalhe {KEY.get_secret_value()}")
+    rounds, wake_up = fake_round(monkeypatch, error), asyncio.Event()
+    wake_up.set()
+    state = CollectionState()
+
+    async with httpx2.AsyncClient() as client:
+        task = start_histories(client, wake_up, state)
+        await settle()
+
+        # A falha sozinha não provoca nova tentativa.
+        assert rounds.started == 1
+        assert state == CollectionState()
+        [record_] = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert "histórico" in record_.getMessage()
+        assert "RuntimeError" in record_.getMessage()
+        assert "detalhe" not in caplog.text
+        assert KEY.get_secret_value() not in caplog.text
+
+        wake_up.set()
+        await settle()
+        assert rounds.started == 2
+        await cancel(task)
+
+
+@pytest.mark.anyio
+async def test_cancelling_the_idle_histories_loop_logs_no_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with httpx2.AsyncClient() as client:
+        task = start_histories(client, asyncio.Event(), CollectionState())
+        await settle()
+
+        await cancel(task)
+
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.anyio
+async def test_cancelling_a_round_stops_the_histories_loop(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rounds, wake_up = fake_round(monkeypatch), asyncio.Event()
+    wake_up.set()
+
+    async with httpx2.AsyncClient() as client:
+        task = start_histories(client, wake_up, CollectionState())
+        await settle()
+        assert rounds.running == 1
+        wake_up.set()
+
+        await cancel(task)
+
+    assert rounds.started == 1
+    assert rounds.running == 0
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
