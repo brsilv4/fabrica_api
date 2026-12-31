@@ -1,6 +1,6 @@
 # fabrica_api: spec do produto
 
-Situação: **aprovada pelo operador em 30/12/2026 (Gate A0)**. Mudança só por PR aprovado por ele.
+Situação: **aprovada pelo operador em 30/12/2026 (Gate A0)**; regra 4 da seleção ampliada em 31/12/2026. Mudança só por PR aprovado por ele.
 
 ## O que é
 
@@ -28,7 +28,9 @@ API HTTP em Python e FastAPI que acompanha as 100 maiores criptomoedas por valor
 1. Partir do top 100 em ordem de valor de mercado, em USD.
 2. Retirar o BTC, que é a referência (a correlação dele consigo mesmo é sempre 1).
 3. Retirar as stablecoins, pela categoria do CoinGecko, não por lista escrita à mão nem por preço perto de 1 dólar.
-4. Retirar versões embrulhadas ou em staking de outra moeda (WBTC, stETH e semelhantes), por uma lista de ids em arquivo de configuração.
+4. Retirar, por uma lista de ids em arquivo de configuração:
+   - versões embrulhadas ou em staking de outra moeda (WBTC, stETH e semelhantes);
+   - ativos do mundo real tokenizados (crédito, fundos, títulos, ouro), como `figure-heloc`. Referência para montar a lista: categoria `tokenized-products` do CoinGecko. Não usar `real-world-assets-rwa`, que inclui moedas comuns, como Chainlink e Stellar.
 5. Ficar com as 10 primeiras.
 
 Se a lista de stablecoins nunca tiver sido obtida, a correlação responde como indisponível. Nunca calcula sem o filtro.
