@@ -1,7 +1,7 @@
 """Estado em memória do processo. Quem coleta escreve; as rotas só leem."""
 
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime
 
 from fabrica_api.coins import Coin
 
@@ -16,7 +16,13 @@ class CollectionState:
     # Ids da última coleta bem-sucedida de stablecoins; None se nunca houve uma.
     stablecoin_ids: set[str] | None = None
     stablecoins_at: datetime | None = None
+    # Fechamentos diários por id, da última busca bem-sucedida de cada moeda.
+    histories: dict[str, dict[date, float]] = field(default_factory=dict)
+    # Horário da última busca de histórico bem-sucedida, de qualquer moeda.
     histories_at: datetime | None = None
+    # Erro atual do histórico por id. Ainda não saem em /health; mesmo assim,
+    # nunca podem conter a chave.
+    history_errors: dict[str, str] = field(default_factory=dict)
     # Erros atuais do top 100 e das stablecoins. Saem em /health como estão:
     # nunca podem conter a chave.
     last_error: str | None = None
