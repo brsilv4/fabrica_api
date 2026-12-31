@@ -8,7 +8,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from fabrica_api.coins import Coin
 
-_BITCOIN_ID = "bitcoin"
+BITCOIN_ID = "bitcoin"
 _SELECTION_SIZE = 10
 _EXCLUDED_IDS_PATH = Path(__file__).with_name("excluded_ids.json")
 _EXCLUDED_IDS = TypeAdapter(list[str], config=ConfigDict(strict=True))
@@ -57,7 +57,7 @@ def select_coins(
     eligible = [
         coin
         for coin in coins
-        if coin.id != _BITCOIN_ID
+        if coin.id != BITCOIN_ID
         and coin.id not in stablecoin_ids
         and coin.id not in excluded_ids
     ]
