@@ -14,6 +14,7 @@ from fabrica_api.collection import (
     collect_stablecoins,
     collect_top_markets,
     daily_retry_wait,
+    fetch_and_record_histories,
     histories_to_fetch,
     refresh_stablecoins,
     refresh_top_markets,
@@ -761,3 +762,183 @@ def test_the_output_keeps_the_order_and_drops_repeated_ids() -> None:
     )
 
     assert due == ["solana", "ethereum"]
+
+
+def chart_of(*days: date) -> str:
+    epoch = date(1970, 1, 1)
+    return json.dumps({"prices": [[(d - epoch).days * DAY_MS, 2.0] for d in days]})
+
+
+TODAY_CHART = chart_of(DAY, NOW.date())
+
+
+class TodayCharts(Charts):
+    """Como Charts, mas o gráfico traz o fechamento de hoje."""
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        response = super().__call__(request)
+        if self.asked[-1] in self.failures:
+            return response
+        return httpx2.Response(200, text=TODAY_CHART)
+
+
+async def record(
+    state: CollectionState,
+    handler: Handler,
+    coin_ids: list[str],
+    clock: Callable[[], datetime] = lambda: NOW,
+) -> None:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        await fetch_and_record_histories(
+            state, client, KEY, clock, FakeSleep(), coin_ids
+        )
+        assert not client.is_closed
+
+
+def test_a_new_state_has_no_history_attempts_nor_failures() -> None:
+    state = CollectionState()
+
+    assert state.history_attempts == {}
+    assert state.history_failures == {}
+
+
+@pytest.mark.anyio
+async def test_todays_close_records_the_attempt_and_clears_the_failures() -> None:
+    state = CollectionState(history_failures={"bitcoin": 3})
+    charts = TodayCharts()
+    readings: list[tuple[int, datetime]] = []
+
+    def clock() -> datetime:
+        readings.append((len(charts.asked), NOW + timedelta(seconds=len(readings))))
+        return readings[-1][1]
+
+    await record(state, charts, ["bitcoin"], clock)
+
+    assert state.histories == {"bitcoin": {DAY: 2.0, NOW.date(): 2.0}}
+    requests_before, last_reading = readings[-1]
+    assert requests_before == 1
+    assert state.history_attempts == {"bitcoin": last_reading}
+    assert state.history_failures == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "body", "requests"),
+    [
+        (503, "", 3),
+        (200, '{"error": "x"}', 1),
+        (200, '{"prices": []}', 1),
+        (200, chart_of(DAY), 1),
+    ],
+)
+async def test_an_attempt_without_todays_close_counts_one_failure(
+    status: int, body: str, requests: int
+) -> None:
+    state = CollectionState()
+    charts = TodayCharts({"ethereum": (status, body)})
+
+    await record(state, charts, THREE)
+
+    assert charts.asked.count("ethereum") == requests
+    assert charts.asked[-1] == "solana"
+    assert state.history_failures == {"ethereum": 1}
+    assert state.history_attempts == dict.fromkeys(THREE, NOW)
+
+
+@pytest.mark.anyio
+async def test_an_unexpected_exception_counts_one_failure() -> None:
+    state, charts = CollectionState(), TodayCharts()
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        if "/ethereum/" in request.url.path:
+            raise RuntimeError("inesperada")
+        return charts(request)
+
+    await record(state, reply, THREE)
+
+    assert list(state.histories) == ["bitcoin", "solana"]
+    assert state.history_failures == {"ethereum": 1}
+    assert state.history_attempts == dict.fromkeys(THREE, NOW)
+
+
+@pytest.mark.anyio
+async def test_consecutive_failures_add_up_and_other_records_stay() -> None:
+    state = CollectionState(
+        history_attempts={"tether": BEFORE}, history_failures={"tether": 5}
+    )
+    later = NOW + timedelta(hours=1)
+
+    await record(state, Replies(401), ["bitcoin"])
+    await record(state, Replies(401), ["bitcoin"], lambda: later)
+
+    assert state.history_attempts == {"tether": BEFORE, "bitcoin": later}
+    assert state.history_failures == {"tether": 5, "bitcoin": 2}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("instant", "offset_hours"),
+    [
+        (datetime(2026, 12, 31, 1, tzinfo=UTC), -3),
+        (datetime(2026, 12, 30, 23, tzinfo=UTC), 3),
+    ],
+)
+@pytest.mark.parametrize("has_utc_date", [True, False])
+async def test_the_success_of_an_attempt_is_decided_by_the_utc_date(
+    instant: datetime, offset_hours: int, has_utc_date: bool
+) -> None:
+    now = instant.astimezone(timezone(timedelta(hours=offset_hours)))
+    assert now.date() != instant.date()
+    day = instant.date() if has_utc_date else now.date()
+    state = CollectionState()
+
+    await record(state, Replies(200, body=chart_of(day)), ["bitcoin"], lambda: now)
+
+    assert state.history_failures == ({} if has_utc_date else {"bitcoin": 1})
+
+
+@pytest.mark.anyio
+async def test_cancellation_keeps_only_the_records_of_the_finished_coins() -> None:
+    state, charts = CollectionState(), TodayCharts()
+    asked: list[str] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        asked.append(request.url.path.split("/")[-2])
+        if asked[-1] == "ethereum":
+            raise asyncio.CancelledError
+        return charts(request)
+
+    with pytest.raises(asyncio.CancelledError):
+        await record(state, reply, THREE)
+
+    assert asked == ["bitcoin", "ethereum"]
+    assert state.history_attempts == {"bitcoin": NOW}
+    assert state.history_failures == {}
+
+
+@pytest.mark.anyio
+async def test_after_a_recorded_failure_the_coin_waits_one_hour() -> None:
+    state = CollectionState()
+    await record(state, Replies(401), ["bitcoin"])
+
+    def due(elapsed: timedelta) -> list[str]:
+        return histories_to_fetch(
+            ["bitcoin"],
+            state.histories,
+            state.history_attempts,
+            state.history_failures,
+            NOW + elapsed,
+        )
+
+    assert due(timedelta(hours=1, seconds=-1)) == []
+    assert due(timedelta(hours=1)) == ["bitcoin"]
+
+
+@pytest.mark.anyio
+async def test_recording_no_coins_means_no_request_and_no_change() -> None:
+    state, charts = state_with_histories(), Charts()
+
+    await record(state, charts, [])
+
+    assert charts.asked == []
+    assert state == state_with_histories()
