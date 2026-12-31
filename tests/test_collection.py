@@ -13,6 +13,8 @@ from fabrica_api.collection import (
     collect_histories,
     collect_stablecoins,
     collect_top_markets,
+    daily_retry_wait,
+    refresh_stablecoins,
     refresh_top_markets,
 )
 from fabrica_api.state import CollectionState
@@ -289,7 +291,7 @@ async def test_an_unexpected_exception_is_logged_without_its_message(
     assert "RuntimeError" in message
     assert __file__ in message
     assert "em raise_with_secret" in message
-    assert "em refresh_top_markets" in message
+    assert "em collect_top_markets" in message
     assert record.exc_info is None
     assert "chave-falsa" not in caplog.text
     assert all("chave-falsa" not in repr(vars(r)) for r in caplog.records)
@@ -560,3 +562,110 @@ async def test_cancellation_stops_the_history_collection() -> None:
 
     assert len(asked) == 1
     assert state == CollectionState()
+
+
+class CountedSleep:
+    """Registra as esperas e levanta StopLoop na de número `calls`."""
+
+    def __init__(self, calls: int) -> None:
+        self.calls = calls
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        if len(self.waits) == self.calls:
+            raise StopLoop
+
+
+async def refresh_stable(
+    state: CollectionState, handler: Handler, sleep: CountedSleep
+) -> None:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        await refresh_stablecoins(state, client, KEY, lambda: NOW, sleep)
+
+
+def hours(*values: int) -> list[float]:
+    return [value * 3600 for value in values]
+
+
+def test_the_daily_retry_wait_doubles_up_to_one_day() -> None:
+    waits = [daily_retry_wait(failures) for failures in range(8)]
+
+    assert waits == hours(24, 1, 2, 4, 8, 16, 24, 24)
+    assert daily_retry_wait(10_000) == 24 * 3600
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("statuses", "waits"),
+    [
+        ((401,), hours(1, 2, 4, 8, 16, 24, 24)),
+        ((200,), hours(24, 24)),
+        ((401, 401, 200, 401), hours(1, 2, 24, 1)),
+    ],
+)
+async def test_the_stablecoins_loop_waits_according_to_the_failures(
+    statuses: tuple[int, ...], waits: list[float]
+) -> None:
+    sleep = CountedSleep(len(waits))
+
+    with pytest.raises(StopLoop):
+        await refresh_stable(
+            CollectionState(), Replies(*statuses, body=STABLECOINS_BODY), sleep
+        )
+
+    assert sleep.waits == waits
+
+
+@pytest.mark.anyio
+async def test_an_empty_stablecoins_list_counts_as_a_failure() -> None:
+    sleep = CountedSleep(2)
+
+    with pytest.raises(StopLoop):
+        await refresh_stable(CollectionState(), Replies(200, body="[]"), sleep)
+
+    assert sleep.waits == hours(1, 2)
+
+
+@pytest.mark.anyio
+async def test_the_stablecoins_loop_survives_an_unexpected_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state, sleep = state_with_stablecoins(), CountedSleep(2)
+
+    def broken(request: httpx2.Request) -> httpx2.Response:
+        raise RuntimeError("falha com chave-falsa")
+
+    with pytest.raises(StopLoop):
+        await refresh_stable(state, broken, sleep)
+
+    assert sleep.waits == hours(1, 2)
+    assert state == replace(
+        state_with_stablecoins(), stablecoins_error="stablecoins: erro inesperado"
+    )
+    records = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(records) == 2
+    for record in records:
+        assert "stablecoins" in record.getMessage()
+        assert "RuntimeError" in record.getMessage()
+        assert record.exc_info is None
+    assert "chave-falsa" not in caplog.text
+    assert "falha com" not in caplog.text
+    assert all("chave-falsa" not in repr(vars(r)) for r in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_cancellation_stops_the_stablecoins_loop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state, sleep = state_with_stablecoins(), CountedSleep(1)
+
+    def cancel(request: httpx2.Request) -> httpx2.Response:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await refresh_stable(state, cancel, sleep)
+
+    assert sleep.waits == []
+    assert state == state_with_stablecoins()
+    assert [r for r in caplog.records if r.levelname == "ERROR"] == []
