@@ -12,6 +12,7 @@ from fabrica_api.coins import Coin, MarketsFormatError
 KEY = SecretStr("chave-falsa")
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
+Step = httpx2.Response | type[httpx2.RequestError]
 
 
 def market(rank: int, coin_id: str) -> dict[str, object]:
@@ -29,11 +30,50 @@ def market(rank: int, coin_id: str) -> dict[str, object]:
 BODY = json.dumps([market(2, "ethereum"), market(1, "bitcoin")])
 
 
-async def fetch(handler: Handler, *, follow_redirects: bool = False) -> list[Coin]:
+class FakeSleep:
+    """Só registra as esperas pedidas; nada dorme."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+
+
+class Script:
+    """Responde um passo por requisição; o último se repete."""
+
+    def __init__(self, *steps: Step) -> None:
+        self.steps = steps
+        self.requests: list[httpx2.Request] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        step = self.steps[min(len(self.requests), len(self.steps) - 1)]
+        self.requests.append(request)
+        if isinstance(step, httpx2.Response):
+            return step
+        raise step("valor ruim: chave-falsa", request=request)
+
+
+def ok() -> httpx2.Response:
+    return httpx2.Response(200, text=BODY)
+
+
+def error(status: int, retry_after: str | None = None) -> httpx2.Response:
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return httpx2.Response(status, headers=headers)
+
+
+async def fetch(
+    handler: Handler,
+    sleep: FakeSleep | None = None,
+    *,
+    follow_redirects: bool = False,
+) -> list[Coin]:
     async with httpx2.AsyncClient(
         transport=httpx2.MockTransport(handler), follow_redirects=follow_redirects
     ) as client:
-        return await fetch_top_markets(client, KEY)
+        return await fetch_top_markets(client, KEY, sleep or FakeSleep())
 
 
 @pytest.mark.anyio
@@ -107,13 +147,14 @@ async def test_redirect_is_not_followed_even_if_the_client_would() -> None:
 async def test_request_failure_has_a_fixed_message_without_the_key(
     error_type: type[httpx2.RequestError], message: str
 ) -> None:
-    def fail(request: httpx2.Request) -> httpx2.Response:
-        raise error_type("valor ruim: chave-falsa", request=request)
+    script, sleep = Script(error_type), FakeSleep()
 
     with pytest.raises(CoinGeckoError) as caught:
-        await fetch(fail)
+        await fetch(script, sleep)
 
     assert str(caught.value) == message
+    assert len(script.requests) == 3
+    assert sleep.waits == [2, 4]
     assert "chave-falsa" not in "".join(traceback.format_exception(caught.value))
 
 
@@ -128,6 +169,162 @@ async def test_the_injected_client_stays_open() -> None:
     transport = httpx2.MockTransport(lambda request: httpx2.Response(200, text=BODY))
 
     async with httpx2.AsyncClient(transport=transport) as client:
-        await fetch_top_markets(client, KEY)
+        await fetch_top_markets(client, KEY, FakeSleep())
 
         assert not client.is_closed
+
+
+@pytest.mark.anyio
+async def test_success_on_the_first_attempt_does_not_wait() -> None:
+    script, sleep = Script(ok()), FakeSleep()
+
+    await fetch(script, sleep)
+
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure",
+    [error(429), error(503), httpx2.ConnectError, httpx2.ReadTimeout],
+)
+async def test_transient_failure_followed_by_success_returns_the_coins(
+    failure: Step,
+) -> None:
+    script, sleep = Script(failure, ok()), FakeSleep()
+
+    coins = await fetch(script, sleep)
+
+    assert [coin.id for coin in coins] == ["ethereum", "bitcoin"]
+    assert len(script.requests) == 2
+    assert sleep.waits == [2]
+
+
+@pytest.mark.anyio
+async def test_persistent_500_gives_up_after_three_attempts() -> None:
+    script, sleep = Script(error(500)), FakeSleep()
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch(script, sleep)
+
+    assert str(caught.value) == "top 100: HTTP 500"
+    assert len(script.requests) == 3
+    assert sleep.waits == [2, 4]
+
+
+@pytest.mark.anyio
+async def test_the_error_of_the_last_attempt_is_raised() -> None:
+    script = Script(error(429), error(503), httpx2.ReadTimeout)
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch(script)
+
+    assert str(caught.value) == "top 100: tempo esgotado"
+    assert len(script.requests) == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [401, 403, 404, 302])
+async def test_permanent_status_is_not_retried(status: int) -> None:
+    script, sleep = Script(error(status), ok()), FakeSleep()
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch(script, sleep)
+
+    assert str(caught.value) == f"top 100: HTTP {status}"
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+
+
+@pytest.mark.anyio
+async def test_body_out_of_format_is_not_retried() -> None:
+    script, sleep = Script(httpx2.Response(200, json={"error": "x"}), ok()), FakeSleep()
+
+    with pytest.raises(MarketsFormatError):
+        await fetch(script, sleep)
+
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+
+
+@pytest.mark.anyio
+async def test_decoding_error_is_not_retried() -> None:
+    script, sleep = Script(httpx2.DecodingError, ok()), FakeSleep()
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch(script, sleep)
+
+    assert str(caught.value) == "top 100: falha de rede"
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+
+
+@pytest.mark.anyio
+async def test_retry_after_replaces_only_that_wait() -> None:
+    script, sleep = Script(error(429, "7"), error(503), ok()), FakeSleep()
+
+    await fetch(script, sleep)
+
+    assert sleep.waits == [7, 4]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("seconds", ["0", "60"])
+async def test_retry_after_within_the_limit_is_used(status: int, seconds: str) -> None:
+    sleep = FakeSleep()
+
+    await fetch(Script(error(status, seconds), ok()), sleep)
+
+    assert sleep.waits == [int(seconds)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("seconds", ["61", "9" * 5000])
+async def test_retry_after_above_the_limit_gives_up_at_once(seconds: str) -> None:
+    script, sleep = Script(error(429, seconds), ok()), FakeSleep()
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch(script, sleep)
+
+    assert str(caught.value) == "top 100: HTTP 429"
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+
+
+@pytest.mark.anyio
+async def test_long_retry_after_on_the_second_attempt_raises_its_error() -> None:
+    script, sleep = Script(error(429), error(503, "61"), ok()), FakeSleep()
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch(script, sleep)
+
+    assert str(caught.value) == "top 100: HTTP 503"
+    assert len(script.requests) == 2
+    assert sleep.waits == [2]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "value", ["Thu, 31 Dec 2026 12:00:00 GMT", "-1", "1.5", "logo", ""]
+)
+async def test_retry_after_in_another_format_uses_the_default_wait(value: str) -> None:
+    sleep = FakeSleep()
+
+    await fetch(Script(error(429, value), ok()), sleep)
+
+    assert sleep.waits == [2]
+
+
+@pytest.mark.anyio
+async def test_every_attempt_sends_the_same_url_and_key() -> None:
+    script = Script(error(429), httpx2.ConnectError, ok())
+
+    await fetch(script)
+
+    assert len(script.requests) == 3
+    assert len({str(request.url) for request in script.requests}) == 1
+    assert [request.headers["x-cg-demo-api-key"] for request in script.requests] == [
+        "chave-falsa"
+    ] * 3
