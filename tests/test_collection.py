@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 
@@ -200,9 +200,13 @@ async def refresh(
     handler: Handler,
     sleep: IntervalSleep,
     clock: Callable[[], datetime] = lambda: NOW,
+    wake_up: asyncio.Event | None = None,
 ) -> None:
+    wake_up = wake_up or asyncio.Event()
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
-        await refresh_top_markets(state, client, KEY, clock, sleep, sleep.interval)
+        await refresh_top_markets(
+            state, client, KEY, clock, sleep, sleep.interval, wake_up
+        )
 
 
 @pytest.mark.anyio
@@ -301,6 +305,73 @@ async def test_an_unexpected_exception_is_logged_without_its_message(
     assert "chave-falsa" not in caplog.text
     assert all("chave-falsa" not in repr(vars(r)) for r in caplog.records)
     assert state.last_error == "top 100: erro inesperado"
+
+
+@pytest.mark.anyio
+async def test_the_loop_gives_one_notice_after_each_collection() -> None:
+    wake_up = asyncio.Event()
+    notices: list[tuple[bool, str | None]] = []
+    state = CollectionState()
+
+    def on_interval() -> None:
+        notices.append((wake_up.is_set(), state.last_error))
+        wake_up.clear()
+
+    calls: list[httpx2.Request] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request)
+        if len(calls) == 3:
+            raise RuntimeError("inesperado")
+        return httpx2.Response(200 if len(calls) == 1 else 401, text=BODY)
+
+    with pytest.raises(StopLoop):
+        await refresh(state, reply, IntervalSleep(600, 3, on_interval), wake_up=wake_up)
+
+    assert notices == [
+        (True, None),
+        (True, "top 100: HTTP 401"),
+        (True, "top 100: erro inesperado"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_retries_give_no_notice_before_the_collection_ends() -> None:
+    wake_up = asyncio.Event()
+    notices: list[tuple[float, bool]] = []
+
+    async def sleep(seconds: float) -> None:
+        notices.append((seconds, wake_up.is_set()))
+        if seconds == 600:
+            raise StopLoop
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(Replies(503, 503, 200))
+    ) as client:
+        with pytest.raises(StopLoop):
+            await refresh_top_markets(
+                CollectionState(), client, KEY, lambda: NOW, sleep, 600, wake_up
+            )
+
+    assert notices == [(2, False), (4, False), (600, True)]
+
+
+@pytest.mark.anyio
+async def test_cancelling_a_collection_stops_the_loop_without_a_notice() -> None:
+    wake_up = asyncio.Event()
+
+    def cancel_request(request: httpx2.Request) -> httpx2.Response:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await refresh(
+            CollectionState(),
+            cancel_request,
+            IntervalSleep(600, 1, lambda: None),
+            wake_up=wake_up,
+        )
+
+    assert not wake_up.is_set()
 
 
 STABLECOINS_BODY = json.dumps([{"id": "tether"}, {"id": "usd-coin"}])
@@ -583,10 +654,14 @@ class CountedSleep:
 
 
 async def refresh_stable(
-    state: CollectionState, handler: Handler, sleep: CountedSleep
+    state: CollectionState,
+    handler: Handler,
+    sleep: Callable[[float], Awaitable[None]],
+    wake_up: asyncio.Event | None = None,
 ) -> None:
+    wake_up = wake_up or asyncio.Event()
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
-        await refresh_stablecoins(state, client, KEY, lambda: NOW, sleep)
+        await refresh_stablecoins(state, client, KEY, lambda: NOW, sleep, wake_up)
 
 
 def hours(*values: int) -> list[float]:
@@ -660,17 +735,50 @@ async def test_the_stablecoins_loop_survives_an_unexpected_exception(
 
 
 @pytest.mark.anyio
+async def test_the_stablecoins_loop_gives_one_notice_after_each_collection() -> None:
+    wake_up = asyncio.Event()
+    notices: list[tuple[bool, str | None]] = []
+    state = CollectionState()
+    replies = iter([(200, STABLECOINS_BODY), (401, ""), (200, "[]")])
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        next_reply = next(replies, None)
+        if next_reply is None:
+            raise RuntimeError("inesperado")
+        status, body = next_reply
+        return httpx2.Response(status, text=body)
+
+    async def sleep(seconds: float) -> None:
+        notices.append((wake_up.is_set(), state.stablecoins_error))
+        wake_up.clear()
+        if len(notices) == 4:
+            raise StopLoop
+
+    with pytest.raises(StopLoop):
+        await refresh_stable(state, reply, sleep, wake_up)
+
+    assert notices == [
+        (True, None),
+        (True, "stablecoins: HTTP 401"),
+        (True, "stablecoins: lista vazia"),
+        (True, "stablecoins: erro inesperado"),
+    ]
+
+
+@pytest.mark.anyio
 async def test_cancellation_stops_the_stablecoins_loop(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     state, sleep = state_with_stablecoins(), CountedSleep(1)
+    wake_up = asyncio.Event()
 
     def cancel(request: httpx2.Request) -> httpx2.Response:
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await refresh_stable(state, cancel, sleep)
+        await refresh_stable(state, cancel, sleep, wake_up)
 
+    assert not wake_up.is_set()
     assert sleep.waits == []
     assert state == state_with_stablecoins()
     assert [r for r in caplog.records if r.levelname == "ERROR"] == []

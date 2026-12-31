@@ -33,16 +33,24 @@ def create_app(
             yield
             return
         async with client_factory() as client:
+            # Um só para as duas coletas: cada uma avisa ao terminar.
+            wake_up = asyncio.Event()
             # Em tarefas de fundo: a subida não espera as coletas. Sem TaskGroup,
             # que cancelaria uma quando a outra falhasse.
             tasks = [
                 asyncio.create_task(
                     refresh_top_markets(
-                        state, client, api_key, clock, sleep, settings.refresh_seconds
+                        state,
+                        client,
+                        api_key,
+                        clock,
+                        sleep,
+                        settings.refresh_seconds,
+                        wake_up,
                     )
                 ),
                 asyncio.create_task(
-                    refresh_stablecoins(state, client, api_key, clock, sleep)
+                    refresh_stablecoins(state, client, api_key, clock, sleep, wake_up)
                 ),
             ]
             try:
