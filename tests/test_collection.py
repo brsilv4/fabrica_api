@@ -1,0 +1,157 @@
+import json
+from collections.abc import Callable
+from datetime import UTC, datetime
+
+import httpx2
+import pytest
+from pydantic import SecretStr
+
+from fabrica_api.coins import Coin
+from fabrica_api.collection import collect_top_markets
+from fabrica_api.state import CollectionState
+
+KEY = SecretStr("chave-falsa")
+BEFORE = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+NOW = datetime(2026, 12, 31, 12, 5, tzinfo=UTC)
+
+Handler = Callable[[httpx2.Request], httpx2.Response]
+
+
+def market(rank: int, coin_id: str) -> dict[str, object]:
+    return {
+        "market_cap_rank": rank,
+        "id": coin_id,
+        "symbol": coin_id[:3],
+        "name": coin_id.title(),
+        "current_price": 10.5,
+        "market_cap": 1000.0,
+        "price_change_percentage_24h": None,
+    }
+
+
+BODY = json.dumps([market(2, "ethereum"), market(1, "bitcoin")])
+OLD_COIN = Coin.model_validate(market(1, "tether"))
+
+
+class Replies:
+    """Responde um status por requisição; o último se repete."""
+
+    def __init__(self, *statuses: int, body: str = BODY) -> None:
+        self.statuses = statuses
+        self.body = body
+        self.requests: list[httpx2.Request] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        status = self.statuses[min(len(self.requests), len(self.statuses) - 1)]
+        self.requests.append(request)
+        return httpx2.Response(status, text=self.body)
+
+
+class FakeSleep:
+    """Só registra as esperas pedidas; nada dorme."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+
+
+def state_with_data() -> CollectionState:
+    return CollectionState(
+        markets=[OLD_COIN], markets_at=BEFORE, last_error="top 100: falha de rede"
+    )
+
+
+async def collect(
+    state: CollectionState,
+    handler: Handler,
+    sleep: FakeSleep | None = None,
+    clock: Callable[[], datetime] = lambda: NOW,
+) -> None:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        await collect_top_markets(state, client, KEY, clock, sleep or FakeSleep())
+        assert not client.is_closed
+
+
+@pytest.mark.anyio
+async def test_success_stores_coins_and_time_and_clears_the_error() -> None:
+    state = state_with_data()
+
+    await collect(state, Replies(200))
+
+    assert state.markets is not None
+    assert [coin.id for coin in state.markets] == ["ethereum", "bitcoin"]
+    assert state.markets_at == NOW
+    assert state.last_error is None
+
+
+@pytest.mark.anyio
+async def test_the_request_carries_the_received_key() -> None:
+    replies = Replies(200)
+
+    await collect(CollectionState(), replies)
+
+    assert [r.headers["x-cg-demo-api-key"] for r in replies.requests] == ["chave-falsa"]
+
+
+@pytest.mark.anyio
+async def test_the_clock_is_read_only_after_the_retries() -> None:
+    replies, sleep = Replies(503, 200), FakeSleep()
+    requests_at_reading: list[int] = []
+
+    def clock() -> datetime:
+        requests_at_reading.append(len(replies.requests))
+        return NOW
+
+    await collect(CollectionState(), replies, sleep, clock)
+
+    assert sleep.waits == [2]
+    assert requests_at_reading == [2]
+
+
+@pytest.mark.anyio
+async def test_persistent_failure_keeps_the_previous_data() -> None:
+    state, sleep = state_with_data(), FakeSleep()
+
+    await collect(state, Replies(503), sleep)
+
+    assert state == CollectionState(
+        markets=[OLD_COIN], markets_at=BEFORE, last_error="top 100: HTTP 503"
+    )
+    assert sleep.waits == [2, 4]
+
+
+@pytest.mark.anyio
+async def test_body_out_of_format_keeps_the_previous_data() -> None:
+    state = state_with_data()
+
+    await collect(state, Replies(200, body='{"error": "x"}'))
+
+    assert state == CollectionState(
+        markets=[OLD_COIN],
+        markets_at=BEFORE,
+        last_error="top 100: resposta fora do formato",
+    )
+
+
+@pytest.mark.anyio
+async def test_failure_on_the_first_collection_leaves_no_data() -> None:
+    state = CollectionState()
+
+    await collect(state, Replies(401))
+
+    assert state == CollectionState(last_error="top 100: HTTP 401")
+
+
+@pytest.mark.anyio
+async def test_unexpected_exception_propagates_and_changes_nothing() -> None:
+    state = state_with_data()
+
+    def broken(request: httpx2.Request) -> httpx2.Response:
+        raise RuntimeError("inesperado")
+
+    with pytest.raises(RuntimeError):
+        await collect(state, broken)
+
+    assert state == state_with_data()
