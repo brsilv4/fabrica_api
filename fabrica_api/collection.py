@@ -19,6 +19,9 @@ from fabrica_api.state import CollectionState
 
 logger = logging.getLogger(__name__)
 
+_HOUR_SECONDS = 3600
+_DAY_SECONDS = 24 * _HOUR_SECONDS
+
 
 async def collect_top_markets(
     state: CollectionState,
@@ -87,12 +90,48 @@ async def refresh_top_markets(
     os dados, vai para `last_error` e para o log, e o laço segue.
     """
     while True:
-        try:
-            await collect_top_markets(state, client, api_key, clock, sleep)
-        except Exception as error:
-            state.last_error = "top 100: erro inesperado"
-            _log_unexpected("top 100", error)
+        message = await _run_guarded(
+            collect_top_markets(state, client, api_key, clock, sleep), "top 100"
+        )
+        if message is not None:
+            state.last_error = message
         await sleep(refresh_seconds)
+
+
+def daily_retry_wait(failures: int) -> float:
+    """Segundos até a próxima rodada de uma coleta diária.
+
+    Sem falhas, um dia. Depois de falhas seguidas, a espera começa em uma hora e
+    dobra a cada falha, até o limite de um dia.
+    """
+    if failures == 0:
+        return _DAY_SECONDS
+    # Com seis falhas a potência já passa de um dia; o teto evita que ela cresça.
+    return min(_HOUR_SECONDS * 2 ** min(failures - 1, 5), _DAY_SECONDS)
+
+
+async def refresh_stablecoins(
+    state: CollectionState,
+    client: httpx2.AsyncClient,
+    api_key: SecretStr,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], Awaitable[None]],
+) -> None:
+    """Coleta as stablecoins repetidamente, até ser cancelado.
+
+    A espera conta do fim da coleta e segue `daily_retry_wait`. Uma exceção
+    inesperada na coleta mantém os dados, vai para `stablecoins_error` e para o
+    log, conta como falha, e o laço segue.
+    """
+    failures = 0
+    while True:
+        message = await _run_guarded(
+            collect_stablecoins(state, client, api_key, clock, sleep), "stablecoins"
+        )
+        if message is not None:
+            state.stablecoins_error = message
+        failures = 0 if state.stablecoins_error is None else failures + 1
+        await sleep(daily_retry_wait(failures))
 
 
 async def collect_histories(
@@ -126,6 +165,19 @@ async def collect_histories(
         except Exception as error:
             state.history_errors[coin_id] = f"{label}: erro inesperado"
             _log_unexpected(label, error)
+
+
+async def _run_guarded(collection: Awaitable[None], label: str) -> str | None:
+    """Aguarda a coleta; se escapar uma exceção, registra e devolve a mensagem.
+
+    O cancelamento não é `Exception` e se propaga.
+    """
+    try:
+        await collection
+    except Exception as error:
+        _log_unexpected(label, error)
+        return f"{label}: erro inesperado"
+    return None
 
 
 def _log_unexpected(label: str, error: Exception) -> None:
