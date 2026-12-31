@@ -1,13 +1,19 @@
-"""`build_correlations`, com o estado montado à mão."""
+"""`build_correlations` e a resposta, com o estado montado à mão."""
 
 import math
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Literal
 
 import pytest
 
 from fabrica_api.coins import Coin
-from fabrica_api.correlations_response import CoinCorrelation, build_correlations
+from fabrica_api.config import Settings
+from fabrica_api.correlations_response import (
+    CoinCorrelation,
+    CorrelationsResponse,
+    build_correlations,
+    build_correlations_response,
+)
 from fabrica_api.selection import StablecoinsUnavailableError
 from fabrica_api.state import CollectionState
 
@@ -168,3 +174,89 @@ def test_without_markets_it_is_a_runtime_error() -> None:
 def test_without_stablecoin_list_the_selection_error_propagates() -> None:
     with pytest.raises(StablecoinsUnavailableError):
         build_correlations(CollectionState(markets=[]), set(), 30)
+
+
+NOW = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+SETTINGS = Settings.from_env({"REFRESH_SECONDS": "600"})
+
+
+def make_collected_state(
+    markets_age: timedelta = timedelta(0), histories_age: timedelta = timedelta(0)
+) -> CollectionState:
+    state = make_state(
+        {
+            "bitcoin": closes(BTC_RETURNS),
+            "mista": closes(MIXED_RETURNS),
+            "excluida": closes(BTC_RETURNS),
+        }
+    )
+    state.markets_at = NOW - markets_age
+    state.histories_at = NOW - histories_age
+    return state
+
+
+def respond(
+    state: CollectionState, window: Literal[30, 90] = 30
+) -> CorrelationsResponse:
+    return build_correlations_response(SETTINGS, state, {"excluida"}, window, NOW)
+
+
+@pytest.mark.parametrize("window", [30, 90])
+def test_response_has_exactly_the_specified_fields(window: Literal[30, 90]) -> None:
+    body = respond(make_collected_state(), window).model_dump()
+
+    assert set(body) == {"window", "coins", "updated_at", "stale", "attribution"}
+    assert body["window"] == window
+    assert body["attribution"] == "Powered by CoinGecko"
+
+
+@pytest.mark.parametrize("window", [30, 90])
+def test_response_coins_are_the_built_correlations(window: Literal[30, 90]) -> None:
+    state = make_collected_state()
+
+    coins = respond(state, window).coins
+
+    assert coins == build_correlations(state, {"excluida"}, window)
+    assert [coin.id for coin in coins] == ["mista"]
+
+
+def test_updated_at_is_the_histories_time_in_utc() -> None:
+    state = make_collected_state()
+    histories_at = datetime(2026, 12, 31, 6, 30, tzinfo=timezone(timedelta(hours=-3)))
+    state.histories_at = histories_at
+
+    updated_at = respond(state).updated_at
+
+    assert updated_at == histories_at
+    assert updated_at.utcoffset() == timedelta(0)
+
+
+@pytest.mark.parametrize(("seconds", "stale"), [(1800, False), (1801, True)])
+def test_old_markets_make_the_response_stale(seconds: int, stale: bool) -> None:
+    state = make_collected_state(markets_age=timedelta(seconds=seconds))
+
+    assert respond(state).stale is stale
+
+
+@pytest.mark.parametrize(("extra", "stale"), [(0, False), (1, True)])
+def test_old_histories_make_the_response_stale(extra: int, stale: bool) -> None:
+    age = timedelta(days=3, seconds=extra)
+
+    assert respond(make_collected_state(histories_age=age)).stale is stale
+
+
+@pytest.mark.parametrize("missing", ["markets", "markets_at", "histories_at"])
+def test_response_without_collected_data_is_a_runtime_error(missing: str) -> None:
+    state = make_collected_state()
+    setattr(state, missing, None)
+
+    with pytest.raises(RuntimeError):
+        respond(state)
+
+
+def test_response_without_stablecoin_list_propagates_the_error() -> None:
+    state = make_collected_state()
+    state.stablecoin_ids = None
+
+    with pytest.raises(StablecoinsUnavailableError):
+        respond(state)
