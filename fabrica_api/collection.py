@@ -1,5 +1,7 @@
 """Coleta de dados do CoinGecko para o estado em memória."""
 
+import logging
+import traceback
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
@@ -9,6 +11,8 @@ from pydantic import SecretStr
 from fabrica_api.coingecko import CoinGeckoError, fetch_top_markets
 from fabrica_api.coins import MarketsFormatError
 from fabrica_api.state import CollectionState
+
+logger = logging.getLogger(__name__)
 
 
 async def collect_top_markets(
@@ -46,8 +50,25 @@ async def refresh_top_markets(
 ) -> None:
     """Coleta o top 100 repetidamente, até ser cancelado.
 
-    O intervalo conta do fim de uma coleta. Uma exceção inesperada encerra o laço.
+    O intervalo conta do fim de uma coleta. Uma exceção inesperada na coleta mantém
+    os dados, vai para `last_error` e para o log, e o laço segue.
     """
     while True:
-        await collect_top_markets(state, client, api_key, clock, sleep)
+        try:
+            await collect_top_markets(state, client, api_key, clock, sleep)
+        except Exception as error:
+            state.last_error = "top 100: erro inesperado"
+            _log_unexpected(error)
         await sleep(refresh_seconds)
+
+
+def _log_unexpected(error: Exception) -> None:
+    """Registra o tipo e a pilha, sem a mensagem, que pode conter a chave."""
+    # walk_tb não lê o código-fonte; só entram arquivo, linha e função.
+    stack = "\n".join(
+        f"  {frame.f_code.co_filename}:{line} em {frame.f_code.co_name}"
+        for frame, line in traceback.walk_tb(error.__traceback__)
+    )
+    logger.error(
+        "Erro inesperado na coleta do top 100: %s\n%s", type(error).__name__, stack
+    )

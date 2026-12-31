@@ -8,7 +8,9 @@ Pronto até aqui: a fundação, com `GET /health`, e a coleta do top 100 na subi
 chave definida, o serviço busca o top 100 em segundo plano e `/health` passa a `ok`;
 depois espera `REFRESH_SECONDS` e busca de novo, até ser encerrado. Se uma busca falhar,
 `last_error` diz o motivo, os últimos dados bons são mantidos e a próxima tentativa vem
-após o intervalo.
+após o intervalo. Isso vale também para um erro inesperado: `last_error` fica
+`top 100: erro inesperado` e o log (stderr) traz o tipo da exceção e a pilha, sem a
+mensagem.
 
 ## Instalar
 
