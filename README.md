@@ -53,8 +53,9 @@ python3 -m venv --clear .venv
 As variáveis são lidas do ambiente do processo; nenhum arquivo `.env` é carregado.
 
 O arquivo [fabrica_api/excluded_ids.json](fabrica_api/excluded_ids.json) lista os ids do
-CoinGecko de moedas embrulhadas ou em staking, a deixar fora da seleção para a
-correlação. O serviço lê o arquivo ao subir, com ou sem a chave; se ele estiver ausente ou
+CoinGecko a deixar fora da seleção para a correlação: moedas embrulhadas ou em staking e
+ativos do mundo real tokenizados (crédito, fundos, títulos, ouro). A lista é fixa: um ativo
+novo desse tipo precisa ser acrescentado à mão. O serviço lê o arquivo ao subir, com ou sem a chave; se ele estiver ausente ou
 for inválido, o serviço não sobe.
 
 ## Rodar
@@ -79,7 +80,7 @@ Campos da resposta:
 | Campo | O que é |
 |---|---|
 | `window` | A janela usada, `30` ou `90` |
-| `coins` | As moedas da seleção, na ordem da posição no CoinGecko |
+| `coins` | As moedas da seleção, em ordem de valor de mercado, da maior para a menor |
 | `updated_at` | Horário (UTC) da última busca de histórico bem-sucedida |
 | `stale` | `true` se o top 100 tem mais de 3 × `REFRESH_SECONDS`, ou se o histórico tem mais de 3 dias |
 | `attribution` | `Powered by CoinGecko` |

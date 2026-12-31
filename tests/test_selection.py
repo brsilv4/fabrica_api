@@ -126,6 +126,16 @@ SPEC_EXCLUDED_IDS = frozenset(
         "ether-fi-staked-eth",
         "renzo-restaked-eth",
         "binance-bitcoin",
+        "figure-heloc",
+        "tether-gold",
+        "blackrock-usd-institutional-digital-liquidity-fund",
+        "hashnote-usyc",
+        "spiko-amundi-overnight-swap-fund-eur",
+        "ondo-us-dollar-yield",
+        "pax-gold",
+        "superstate-short-duration-us-government-securities-fund-ustb",
+        "janus-henderson-anemoy-aaa-clo-fund",
+        "eutbl",
     }
 )
 
