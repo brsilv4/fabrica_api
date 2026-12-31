@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx2
 import pytest
@@ -17,6 +18,7 @@ WITH_KEY = Settings(api_key=SecretStr("chave-falsa"))
 COLLECTED_AT = datetime(2026, 12, 31, 12, 5, tzinfo=UTC)
 NO_KEY = "Chave ausente: defina a variável COINGECKO_API_KEY e reinicie."
 WAITING = "Aguardando a primeira coleta do top 100."
+NO_STABLECOINS = "Lista de stablecoins ainda não obtida."
 
 
 def make_coin(rank: int) -> Coin:
@@ -70,7 +72,13 @@ def test_returns_the_100_coins_in_the_stored_order() -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"coins", "updated_at", "stale", "attribution"}
+    assert set(body) == {
+        "coins",
+        "updated_at",
+        "stale",
+        "attribution",
+        "stablecoin_reason",
+    }
     assert [coin["rank"] for coin in body["coins"]] == list(range(100, 0, -1))
     assert body["updated_at"] == "2026-12-31T12:05:00Z"
     assert body["stale"] is False
@@ -88,6 +96,7 @@ def test_each_coin_has_exactly_the_spec_fields_and_keeps_null() -> None:
         "price_usd": 1.5,
         "market_cap_usd": 999.25,
         "change_24h_percent": None,
+        "is_stablecoin": None,
     }
     fields = set(body["coins"][0])
     assert all(set(coin) == fields for coin in body["coins"])
@@ -135,3 +144,68 @@ def test_answers_503_until_the_first_collection_fills_the_state() -> None:
     state.markets_at = COLLECTED_AT
 
     assert client.get("/coins").status_code == 200
+
+
+def stablecoin_flags(body: dict[str, Any]) -> dict[str, bool | None]:
+    return {coin["id"]: coin["is_stablecoin"] for coin in body["coins"]}
+
+
+def test_without_stablecoin_list_every_coin_is_null_with_a_reason() -> None:
+    response = build_client(collected_state()).get("/coins")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["coins"]) == 100
+    assert all("is_stablecoin" in coin for coin in body["coins"])
+    assert set(stablecoin_flags(body).values()) == {None}
+    assert body["stablecoin_reason"] == NO_STABLECOINS
+
+
+def test_stablecoins_are_matched_by_id_and_not_by_symbol() -> None:
+    state = collected_state()
+    state.stablecoin_ids = {"moeda-2", "m3"}
+
+    body = build_client(state).get("/coins").json()
+
+    flags = stablecoin_flags(body)
+    assert len(flags) == 100
+    assert flags.pop("moeda-2") is True
+    assert all(flag is False for flag in flags.values())
+    assert body["stablecoin_reason"] is None
+
+
+def test_an_empty_stablecoin_list_counts_as_obtained() -> None:
+    state = collected_state()
+    state.stablecoin_ids = set()
+
+    body = build_client(state).get("/coins").json()
+
+    assert all(coin["is_stablecoin"] is False for coin in body["coins"])
+    assert body["stablecoin_reason"] is None
+
+
+def test_a_list_obtained_later_shows_up_in_the_next_request() -> None:
+    state = collected_state()
+    client = build_client(state)
+
+    before = client.get("/coins").json()
+    state.stablecoin_ids = {"moeda-2"}
+    after = client.get("/coins").json()
+
+    assert stablecoin_flags(before)["moeda-2"] is None
+    assert before["stablecoin_reason"] == NO_STABLECOINS
+    assert stablecoin_flags(after)["moeda-2"] is True
+    assert stablecoin_flags(after)["moeda-1"] is False
+    assert after["stablecoin_reason"] is None
+
+
+def test_a_later_stablecoin_failure_keeps_the_previous_list() -> None:
+    state = collected_state()
+    state.stablecoin_ids = {"moeda-2"}
+    state.stablecoins_error = "stablecoins: HTTP 503"
+
+    body = build_client(state).get("/coins").json()
+
+    assert stablecoin_flags(body)["moeda-2"] is True
+    assert stablecoin_flags(body)["moeda-1"] is False
+    assert body["stablecoin_reason"] is None
