@@ -15,6 +15,7 @@ from fabrica_api.collection import (
     collect_top_markets,
     daily_retry_wait,
     fetch_and_record_histories,
+    fetch_history_round,
     histories_to_fetch,
     refresh_stablecoins,
     refresh_top_markets,
@@ -942,3 +943,123 @@ async def test_recording_no_coins_means_no_request_and_no_change() -> None:
 
     assert charts.asked == []
     assert state == state_with_histories()
+
+
+def ranked(coin_id: str, market_cap: float) -> Coin:
+    return Coin.model_validate({**market(1, coin_id), "market_cap": market_cap})
+
+
+# Doze elegíveis, da maior para a menor.
+ELIGIBLE = [f"coin-{number:02}" for number in range(12)]
+
+
+def state_for_round(coin_ids: list[str]) -> CollectionState:
+    return CollectionState(
+        markets=[ranked(coin_id, 100.0) for coin_id in coin_ids],
+        stablecoin_ids={"tether"},
+    )
+
+
+async def run_round(
+    state: CollectionState,
+    handler: Handler,
+    sleep: FakeSleep | None = None,
+    excluded_ids: frozenset[str] = frozenset(),
+) -> None:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        await fetch_history_round(
+            state, client, KEY, lambda: NOW, sleep or FakeSleep(), excluded_ids
+        )
+        assert not client.is_closed
+
+
+@pytest.mark.anyio
+async def test_the_round_fetches_bitcoin_and_then_the_ten_largest_eligible() -> None:
+    caps = {coin_id: 1000.0 - number for number, coin_id in enumerate(ELIGIBLE)}
+    caps |= {"bitcoin": 5000.0, "tether": 4000.0, "wrapped": 3000.0}
+    # Ordem alfabética invertida: diferente da ordem por valor de mercado.
+    markets = [ranked(coin_id, caps[coin_id]) for coin_id in sorted(caps)[::-1]]
+    state = CollectionState(markets=markets, stablecoin_ids={"tether"})
+    charts = TodayCharts()
+
+    await run_round(state, charts, excluded_ids=frozenset({"wrapped"}))
+
+    assert charts.asked == ["bitcoin", *ELIGIBLE[:10]]
+
+
+@pytest.mark.anyio
+async def test_the_round_fetches_bitcoin_even_outside_the_top_markets() -> None:
+    charts = TodayCharts()
+
+    await run_round(state_for_round(["ethereum"]), charts)
+
+    assert charts.asked == ["bitcoin", "ethereum"]
+
+
+@pytest.mark.anyio
+async def test_the_round_skips_up_to_date_and_waiting_coins() -> None:
+    state = state_for_round(["ethereum", "solana", "cardano", "ripple"])
+    state.histories = {"bitcoin": TODAY_CLOSES, "ethereum": TODAY_CLOSES}
+    state.history_attempts = {
+        "solana": NOW - timedelta(minutes=59),
+        "cardano": NOW - timedelta(hours=1),
+    }
+    state.history_failures = {"solana": 1, "cardano": 1}
+    charts = TodayCharts()
+
+    await run_round(state, charts)
+
+    assert charts.asked == ["cardano", "ripple"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("markets", "stablecoin_ids"),
+    [
+        (None, {"tether"}),
+        ([], {"tether"}),
+        ([OLD_COIN], None),
+        ([OLD_COIN], set()),
+    ],
+)
+async def test_the_round_does_nothing_without_markets_or_stablecoins(
+    markets: list[Coin] | None, stablecoin_ids: set[str] | None
+) -> None:
+    def build() -> CollectionState:
+        return replace(
+            state_with_histories(),
+            markets=None if markets is None else list(markets),
+            stablecoin_ids=None if stablecoin_ids is None else set(stablecoin_ids),
+        )
+
+    state, charts = build(), TodayCharts()
+
+    await run_round(state, charts)
+
+    assert charts.asked == []
+    assert state == build()
+
+
+@pytest.mark.anyio
+async def test_a_failed_coin_does_not_stop_the_round() -> None:
+    state = state_for_round(["ethereum", "solana"])
+    charts, sleep = TodayCharts({"ethereum": (503, "")}), FakeSleep()
+
+    await run_round(state, charts, sleep)
+
+    assert list(dict.fromkeys(charts.asked)) == THREE
+    assert list(state.histories) == ["bitcoin", "solana"]
+    assert state.history_attempts == dict.fromkeys(THREE, NOW)
+    assert state.history_failures == {"ethereum": 1}
+    assert sleep.waits == [2, 4]
+
+
+@pytest.mark.anyio
+async def test_a_second_round_at_the_same_time_makes_no_request() -> None:
+    state = state_for_round(["ethereum", "solana"])
+    await run_round(state, TodayCharts({"ethereum": (503, "")}))
+    charts = TodayCharts()
+
+    await run_round(state, charts)
+
+    assert charts.asked == []

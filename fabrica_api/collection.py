@@ -3,6 +3,7 @@
 import logging
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from datetime import UTC, date, datetime
 
 import httpx2
@@ -15,6 +16,7 @@ from fabrica_api.coingecko import (
     fetch_top_markets,
 )
 from fabrica_api.coins import MarketsFormatError
+from fabrica_api.selection import BITCOIN_ID, select_coins
 from fabrica_api.state import CollectionState
 
 logger = logging.getLogger(__name__)
@@ -224,6 +226,32 @@ async def fetch_and_record_histories(
             state.history_failures.pop(coin_id, None)
         else:
             state.history_failures[coin_id] = state.history_failures.get(coin_id, 0) + 1
+
+
+async def fetch_history_round(
+    state: CollectionState,
+    client: httpx2.AsyncClient,
+    api_key: SecretStr,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], Awaitable[None]],
+    excluded_ids: AbstractSet[str],
+) -> None:
+    """Executa uma rodada de históricos: o do BTC e os das moedas selecionadas.
+
+    Sem o top 100 ou sem a lista de stablecoins, não faz nada. Só busca o que
+    `histories_to_fetch` indica, e o cliente é de quem chama.
+    """
+    if not state.markets or not state.stablecoin_ids:
+        return
+    selected = select_coins(state.markets, state.stablecoin_ids, excluded_ids)
+    coin_ids = histories_to_fetch(
+        [BITCOIN_ID, *(coin.id for coin in selected)],
+        state.histories,
+        state.history_attempts,
+        state.history_failures,
+        clock(),
+    )
+    await fetch_and_record_histories(state, client, api_key, clock, sleep, coin_ids)
 
 
 async def _run_guarded(collection: Awaitable[None], label: str) -> str | None:
