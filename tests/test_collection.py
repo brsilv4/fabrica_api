@@ -1175,6 +1175,46 @@ async def test_a_second_round_at_the_same_time_makes_no_request() -> None:
     assert charts.asked == []
 
 
+@pytest.mark.anyio
+async def test_the_round_drops_the_errors_of_coins_out_of_the_selection() -> None:
+    caps = {coin_id: 1000.0 - number for number, coin_id in enumerate(ELIGIBLE)}
+    caps |= {"tether": 4000.0, "wrapped": 3000.0}
+    state = CollectionState(
+        markets=[ranked(coin_id, cap) for coin_id, cap in caps.items()],
+        stablecoin_ids={"tether"},
+        # Todas em dia: não há nada a buscar, e a limpeza acontece mesmo assim.
+        histories=dict.fromkeys(["bitcoin", *ELIGIBLE], TODAY_CLOSES),
+        history_errors={
+            coin_id: f"histórico {coin_id}: HTTP 503"
+            for coin_id in ("tether", "wrapped", ELIGIBLE[10], "gone", ELIGIBLE[9])
+        },
+    )
+    charts = TodayCharts()
+
+    await run_round(state, charts, excluded_ids=frozenset({"wrapped"}))
+
+    assert charts.asked == []
+    assert list(state.history_errors) == [ELIGIBLE[9]]
+
+
+@pytest.mark.anyio
+async def test_the_round_keeps_the_errors_of_waiting_coins_and_of_bitcoin() -> None:
+    errors = {
+        "bitcoin": "histórico bitcoin: HTTP 500",
+        "solana": "histórico solana: sem fechamentos",
+    }
+    state = state_for_round(["solana", "ethereum"])
+    state.history_errors = dict(errors)
+    state.history_attempts = dict.fromkeys(errors, NOW - timedelta(minutes=59))
+    state.history_failures = dict.fromkeys(errors, 1)
+    charts = TodayCharts()
+
+    await run_round(state, charts)
+
+    assert charts.asked == ["ethereum"]
+    assert state.history_errors == errors
+
+
 async def settle() -> None:
     """Cede o controle até as tarefas prontas avançarem; não espera tempo."""
     for _ in range(100):

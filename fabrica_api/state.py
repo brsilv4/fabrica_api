@@ -20,8 +20,8 @@ class CollectionState:
     histories: dict[str, dict[date, float]] = field(default_factory=dict)
     # Horário da última busca de histórico bem-sucedida, de qualquer moeda.
     histories_at: datetime | None = None
-    # Erro atual do histórico por id. Ainda não saem em /health; mesmo assim,
-    # nunca podem conter a chave.
+    # Erro atual do histórico por id. Saem em /health como estão: nunca podem
+    # conter a chave.
     history_errors: dict[str, str] = field(default_factory=dict)
     # Fim da última tentativa de histórico por id, com ou sem sucesso.
     history_attempts: dict[str, datetime] = field(default_factory=dict)

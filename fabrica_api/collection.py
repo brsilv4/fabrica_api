@@ -245,14 +245,18 @@ async def fetch_history_round(
 ) -> None:
     """Executa uma rodada de históricos: o do BTC e os das moedas selecionadas.
 
-    Sem o top 100 ou sem a lista de stablecoins, não faz nada. Só busca o que
-    `histories_to_fetch` indica, e o cliente é de quem chama.
+    Sem o top 100 ou sem a lista de stablecoins, não faz nada. Antes das buscas,
+    apaga de `history_errors` os erros de quem não é o BTC nem está na seleção. Só
+    busca o que `histories_to_fetch` indica, e o cliente é de quem chama.
     """
     if not state.markets or not state.stablecoin_ids:
         return
     selected = select_coins(state.markets, state.stablecoin_ids, excluded_ids)
+    wanted = [BITCOIN_ID, *(coin.id for coin in selected)]
+    for coin_id in state.history_errors.keys() - set(wanted):
+        del state.history_errors[coin_id]
     coin_ids = histories_to_fetch(
-        [BITCOIN_ID, *(coin.id for coin in selected)],
+        wanted,
         state.histories,
         state.history_attempts,
         state.history_failures,

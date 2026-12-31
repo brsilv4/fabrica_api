@@ -37,8 +37,15 @@ def build_health(settings: Settings, state: CollectionState) -> Health:
 
 
 def _current_errors(state: CollectionState) -> str | None:
-    """Junta os erros das coletas, o do top 100 primeiro; None se não há nenhum."""
-    errors = (state.last_error, state.stablecoins_error)
+    """Junta os erros das coletas; None se não há nenhum.
+
+    A ordem é a do top 100, a das stablecoins e a dos históricos, por id.
+    """
+    errors = (
+        state.last_error,
+        state.stablecoins_error,
+        *(state.history_errors[coin_id] for coin_id in sorted(state.history_errors)),
+    )
     return "; ".join(error for error in errors if error is not None) or None
 
 
