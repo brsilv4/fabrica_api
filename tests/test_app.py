@@ -22,8 +22,12 @@ NOW = datetime(2026, 12, 31, 12, 5, tzinfo=UTC)
 WAITING = "Aguardando a primeira coleta do top 100."
 # Limite de segurança para um teste quebrado não travar; não é uma espera.
 TIMEOUT = 5.0
-# Esperas entre as tentativas de uma mesma coleta.
+# Esperas entre as tentativas de uma mesma coleta, iguais nas duas.
 RETRY_WAITS = (2, 4)
+# Esperas entre as coletas de stablecoins; as demais são do top 100.
+STABLECOINS_WAITS = (86400, 3600)
+MARKETS, STABLECOINS = "top 100", "stablecoins"
+BOTH = (MARKETS, STABLECOINS)
 
 BODY = json.dumps(
     [
@@ -45,18 +49,28 @@ Handler = (
 )
 
 
+def collection_of(request: httpx2.Request) -> str:
+    category = request.url.params.get("category")
+    return STABLECOINS if category == "stablecoins" else MARKETS
+
+
 class WatchedState(CollectionState):
-    """Avisa quando a coleta termina: `last_error` é a última escrita dela."""
+    """Avisa quando cada coleta termina, pela última escrita dela."""
 
     def __init__(self) -> None:
         super().__init__()
         self.collected = threading.Event()
+        self.stablecoins_collected = threading.Event()
 
     def __setattr__(self, name: str, value: object) -> None:
         super().__setattr__(name, value)
-        # O evento ainda não existe enquanto o __init__ preenche os campos.
-        if name == "last_error" and "collected" in self.__dict__:
+        # Os eventos ainda não existem enquanto o __init__ preenche os campos.
+        if "stablecoins_collected" not in self.__dict__:
+            return
+        if name == "last_error":
             self.collected.set()
+        elif name == "stablecoins_error":
+            self.stablecoins_collected.set()
 
 
 class Clients:
@@ -74,6 +88,10 @@ class Clients:
         return client
 
     @property
+    def all_open(self) -> bool:
+        return [client.is_closed for client in self.created] == [False]
+
+    @property
     def all_closed(self) -> bool:
         return [client.is_closed for client in self.created] == [True]
 
@@ -81,27 +99,41 @@ class Clients:
 class FakeSleep:
     """Repetições retornam na hora; a espera do intervalo bloqueia até o cancelamento.
 
-    As primeiras `released` esperas do intervalo também retornam na hora.
+    As primeiras `released` esperas do top 100 também retornam na hora, e a da
+    coleta `failing` levanta RuntimeError.
     """
 
-    def __init__(self, released: int = 0) -> None:
+    def __init__(self, released: int = 0, failing: str | None = None) -> None:
         self.released = released
-        self.waits: list[float] = []
-        self.blocked = threading.Event()
-        self.cancelled = threading.Event()
+        self.failing = failing
+        self.clients: Clients | None = None
+        self.retries: list[float] = []
+        self.waits: dict[str, list[float]] = {name: [] for name in BOTH}
+        self.blocked = {name: threading.Event() for name in BOTH}
+        self.failed = threading.Event()
+        # Por coleta cancelada: o cliente ainda estava aberto?
+        self.cancelled: dict[str, bool] = {}
+
+    def record_cancel(self, name: str) -> None:
+        self.cancelled[name] = self.clients is not None and self.clients.all_open
 
     async def __call__(self, seconds: float) -> None:
-        self.waits.append(seconds)
         if seconds in RETRY_WAITS:
+            self.retries.append(seconds)
             return
-        if self.released:
+        name = STABLECOINS if seconds in STABLECOINS_WAITS else MARKETS
+        self.waits[name].append(seconds)
+        if name == self.failing:
+            self.failed.set()
+            raise RuntimeError(f"espera quebrada: {name}")
+        if name == MARKETS and self.released:
             self.released -= 1
             return
-        self.blocked.set()
+        self.blocked[name].set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            self.cancelled.set()
+            self.record_cancel(name)
             raise
 
 
@@ -111,16 +143,18 @@ def build_app(
     settings: Settings = WITH_KEY,
     sleep: FakeSleep | None = None,
 ) -> FastAPI:
+    sleep = sleep or FakeSleep()
+    sleep.clients = clients
     return create_app(
         settings,
         state,
         client_factory=clients,
         clock=lambda: NOW,
-        sleep=sleep or FakeSleep(),
+        sleep=sleep,
     )
 
 
-def test_startup_collects_the_top_100_and_shutdown_closes_the_client() -> None:
+def test_startup_collects_both_and_shutdown_closes_the_client() -> None:
     requests: list[httpx2.Request] = []
 
     def reply(request: httpx2.Request) -> httpx2.Response:
@@ -131,37 +165,55 @@ def test_startup_collects_the_top_100_and_shutdown_closes_the_client() -> None:
 
     with TestClient(build_app(state, clients)) as client:
         assert state.collected.wait(TIMEOUT)
+        assert state.stablecoins_collected.wait(TIMEOUT)
         body = client.get("/health").json()
 
     assert body["status"] == "ok"
     assert body["last_collections"]["markets"] == "2026-12-31T12:05:00Z"
-    assert [r.url.path for r in requests] == ["/api/v3/coins/markets"]
-    assert requests[0].url.params["per_page"] == "100"
-    assert requests[0].headers["x-cg-demo-api-key"] == "chave-falsa"
+    assert body["last_collections"]["stablecoins"] == "2026-12-31T12:05:00Z"
+    assert [r.url.path for r in requests] == ["/api/v3/coins/markets"] * 2
+    markets, stablecoins = sorted(requests, key=collection_of, reverse=True)
+    assert "category" not in markets.url.params
+    assert markets.url.params["per_page"] == "100"
+    assert stablecoins.url.params["category"] == "stablecoins"
+    assert {r.headers["x-cg-demo-api-key"] for r in requests} == {"chave-falsa"}
     assert clients.all_closed
 
 
-def test_startup_does_not_wait_and_shutdown_cancels_the_collection() -> None:
-    started, cancelled = threading.Event(), threading.Event()
+@pytest.mark.parametrize("stuck", [(), (MARKETS,), (STABLECOINS,), BOTH])
+def test_a_stuck_collection_does_not_hold_the_other_and_shutdown_cancels_both(
+    stuck: tuple[str, ...],
+) -> None:
+    started = {name: threading.Event() for name in BOTH}
+    sleep = FakeSleep()
 
-    async def stuck(request: httpx2.Request) -> httpx2.Response:
-        started.set()
+    async def reply(request: httpx2.Request) -> httpx2.Response:
+        name = collection_of(request)
+        if name not in stuck:
+            return httpx2.Response(200, text=BODY)
+        started[name].set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            cancelled.set()
+            sleep.record_cancel(name)
             raise
         raise AssertionError("o evento nunca é liberado")
 
-    clients = Clients(stuck)
+    clients = Clients(reply)
 
-    with TestClient(build_app(CollectionState(), clients)) as client:
-        assert started.wait(TIMEOUT)
+    with TestClient(build_app(CollectionState(), clients, sleep=sleep)) as client:
+        for name in BOTH:
+            event = started[name] if name in stuck else sleep.blocked[name]
+            assert event.wait(TIMEOUT)
         body = client.get("/health").json()
-        assert not cancelled.is_set()
+        assert sleep.cancelled == {}
+        assert clients.all_open
 
-    assert body["reason"] == WAITING
-    assert cancelled.is_set()
+    collected = body["last_collections"]
+    assert (collected["markets"] is None) == (MARKETS in stuck)
+    assert (collected["stablecoins"] is None) == (STABLECOINS in stuck)
+    assert (body["reason"] == WAITING) == (MARKETS in stuck)
+    assert sleep.cancelled == {MARKETS: True, STABLECOINS: True}
     assert clients.all_closed
 
 
@@ -177,7 +229,8 @@ def test_without_key_no_client_is_created() -> None:
         "Chave ausente: defina a variável COINGECKO_API_KEY e reinicie."
     )
     assert clients.created == []
-    assert sleep.waits == []
+    assert sleep.waits == {MARKETS: [], STABLECOINS: []}
+    assert sleep.retries == []
 
 
 def test_the_collection_repeats_after_the_configured_interval() -> None:
@@ -192,49 +245,78 @@ def test_the_collection_repeats_after_the_configured_interval() -> None:
     app = build_app(CollectionState(), Clients(reply), settings, sleep)
 
     with TestClient(app):
-        assert sleep.blocked.wait(TIMEOUT)
+        assert sleep.blocked[MARKETS].wait(TIMEOUT)
 
-    assert sleep.waits == [600, 600]
-    assert len(requests) == 2
-
-
-def test_shutdown_during_the_interval_cancels_the_wait_and_closes_the_client() -> None:
-    clients = Clients(lambda request: httpx2.Response(200, text=BODY))
-    sleep = FakeSleep()
-
-    with TestClient(build_app(CollectionState(), clients, sleep=sleep)):
-        assert sleep.blocked.wait(TIMEOUT)
-        assert not sleep.cancelled.is_set()
-        assert not clients.all_closed
-
-    assert sleep.cancelled.is_set()
-    assert clients.all_closed
+    assert sleep.waits[MARKETS] == [600, 600]
+    assert [collection_of(r) for r in requests].count(MARKETS) == 2
 
 
 def test_a_transient_failure_is_retried_with_the_injected_sleep() -> None:
     statuses = iter([503, 200])
-    clients = Clients(lambda request: httpx2.Response(next(statuses), text=BODY))
-    state, sleep = WatchedState(), FakeSleep()
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        status = 200 if collection_of(request) == STABLECOINS else next(statuses)
+        return httpx2.Response(status, text=BODY)
+
+    clients, state, sleep = Clients(reply), WatchedState(), FakeSleep()
 
     with TestClient(build_app(state, clients, sleep=sleep)) as client:
-        assert sleep.blocked.wait(TIMEOUT)
+        assert sleep.blocked[MARKETS].wait(TIMEOUT)
         body = client.get("/health").json()
 
-    assert sleep.waits == [2, 300]
+    assert sleep.retries == [2]
+    assert sleep.waits[MARKETS] == [300]
     assert body["status"] == "ok"
     assert body["last_error"] is None
 
 
-def test_a_refused_request_shows_in_last_error_and_the_service_stays_up() -> None:
-    clients = Clients(lambda request: httpx2.Response(401))
-    state = WatchedState()
+@pytest.mark.parametrize(
+    ("refused", "status"), [(STABLECOINS, "ok"), (MARKETS, "unavailable")]
+)
+def test_a_refused_collection_shows_in_last_error_and_the_other_is_collected(
+    refused: str, status: str
+) -> None:
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        code = 401 if collection_of(request) == refused else 200
+        return httpx2.Response(code, text=BODY)
+
+    state, clients = WatchedState(), Clients(reply)
 
     with TestClient(build_app(state, clients)) as client:
         assert state.collected.wait(TIMEOUT)
+        assert state.stablecoins_collected.wait(TIMEOUT)
         response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json()["last_error"] == "top 100: HTTP 401"
+    body = response.json()
+    assert body["status"] == status
+    assert body["last_error"] == f"{refused}: HTTP 401"
+    collected = body["last_collections"]
+    assert (collected["markets"] is None) == (refused == MARKETS)
+    assert (collected["stablecoins"] is None) == (refused == STABLECOINS)
+
+
+@pytest.mark.parametrize(("failing", "other"), [BOTH, BOTH[::-1]])
+def test_a_dead_collection_leaves_the_other_running_until_shutdown(
+    failing: str, other: str
+) -> None:
+    sleep = FakeSleep(failing=failing)
+    clients = Clients(lambda request: httpx2.Response(200, text=BODY))
+    app = build_app(CollectionState(), clients, sleep=sleep)
+
+    # As conferências ficam fora: o erro do encerramento esconderia uma falha.
+    with (
+        pytest.raises(RuntimeError, match=f"espera quebrada: {failing}"),
+        TestClient(app) as client,
+    ):
+        ready = sleep.failed.wait(TIMEOUT) and sleep.blocked[other].wait(TIMEOUT)
+        client.get("/health")
+        before = (dict(sleep.cancelled), clients.all_open)
+
+    assert ready
+    assert before == ({}, True)
+    assert sleep.cancelled == {other: True}
+    assert clients.all_closed
 
 
 def test_an_unexpected_exception_keeps_the_loop_and_shutdown_is_clean() -> None:
@@ -245,13 +327,16 @@ def test_an_unexpected_exception_keeps_the_loop_and_shutdown_is_clean() -> None:
     sleep = FakeSleep()
 
     with TestClient(build_app(CollectionState(), clients, sleep=sleep)) as client:
-        assert sleep.blocked.wait(TIMEOUT)
+        for name in BOTH:
+            assert sleep.blocked[name].wait(TIMEOUT)
         response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json()["last_error"] == "top 100: erro inesperado"
-    assert sleep.waits == [300]
-    assert sleep.cancelled.is_set()
+    assert response.json()["last_error"] == (
+        "top 100: erro inesperado; stablecoins: erro inesperado"
+    )
+    assert sleep.waits == {MARKETS: [300], STABLECOINS: [3600]}
+    assert sleep.cancelled == {MARKETS: True, STABLECOINS: True}
     assert clients.all_closed
 
 
