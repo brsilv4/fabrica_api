@@ -7,11 +7,12 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import httpx2
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
+from fabrica_api.coins_response import CoinsResponse, build_coins
 from fabrica_api.collection import refresh_top_markets
 from fabrica_api.config import Settings
-from fabrica_api.health import Health, build_health
+from fabrica_api.health import Health, build_health, unavailable_reason
 from fabrica_api.state import CollectionState
 
 
@@ -53,6 +54,13 @@ def create_app(
     @app.get("/health")
     async def health() -> Health:
         return build_health(settings, state)
+
+    @app.get("/coins")
+    async def coins() -> CoinsResponse:
+        reason = unavailable_reason(settings, state)
+        if reason is not None:
+            raise HTTPException(status_code=503, detail=reason)
+        return build_coins(settings, state, clock())
 
     return app
 
