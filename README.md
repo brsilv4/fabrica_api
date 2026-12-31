@@ -28,7 +28,11 @@ python3 -m venv --clear .venv
 | `COINGECKO_API_KEY` | nenhum | Chave do plano Demo do CoinGecko. Sem ela o serviço sobe e `/health` explica o que falta |
 | `REFRESH_SECONDS` | `300` | Intervalo entre as coletas do top 100, em segundos inteiros, contado do fim de uma coleta ao início da seguinte. Valor inválido impede o serviço de subir. Abaixo de uns 280 s, a cota mensal do plano Demo não basta |
 
-As variáveis são lidas do ambiente do processo; nenhum arquivo é carregado.
+As variáveis são lidas do ambiente do processo; nenhum arquivo `.env` é carregado.
+
+O arquivo [fabrica_api/excluded_ids.json](fabrica_api/excluded_ids.json) lista os ids do
+CoinGecko de moedas embrulhadas ou em staking, a deixar fora da seleção para a
+correlação. A função `load_excluded_ids` trata arquivo ausente ou inválido como erro.
 
 ## Rodar
 
