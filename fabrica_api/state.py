@@ -3,11 +3,15 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from fabrica_api.coins import Coin
+
 
 @dataclass
 class CollectionState:
-    """Horário (com fuso, em UTC) da última coleta bem-sucedida de cada tipo."""
+    """Dados coletados e o horário (UTC) da última coleta bem-sucedida de cada tipo."""
 
+    # Top 100 da última coleta bem-sucedida; None se nunca houve uma.
+    markets: list[Coin] | None = None
     markets_at: datetime | None = None
     stablecoins_at: datetime | None = None
     histories_at: datetime | None = None
