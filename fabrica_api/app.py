@@ -11,7 +11,11 @@ import httpx2
 from fastapi import FastAPI, HTTPException
 
 from fabrica_api.coins_response import CoinsResponse, build_coins
-from fabrica_api.collection import refresh_stablecoins, refresh_top_markets
+from fabrica_api.collection import (
+    refresh_histories,
+    refresh_stablecoins,
+    refresh_top_markets,
+)
 from fabrica_api.config import Settings
 from fabrica_api.health import Health, build_health, unavailable_reason
 from fabrica_api.selection import load_excluded_ids
@@ -36,7 +40,7 @@ def create_app(
             yield
             return
         async with client_factory() as client:
-            # Um só para as duas coletas: cada uma avisa ao terminar.
+            # As duas coletas avisam ao terminar; a dos históricos espera o aviso.
             wake_up = asyncio.Event()
             # Em tarefas de fundo: a subida não espera as coletas. Sem TaskGroup,
             # que cancelaria uma quando a outra falhasse.
@@ -54,6 +58,11 @@ def create_app(
                 ),
                 asyncio.create_task(
                     refresh_stablecoins(state, client, api_key, clock, sleep, wake_up)
+                ),
+                asyncio.create_task(
+                    refresh_histories(
+                        state, client, api_key, clock, sleep, excluded_ids, wake_up
+                    )
                 ),
             ]
             try:

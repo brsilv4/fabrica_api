@@ -4,7 +4,7 @@ import asyncio
 import json
 import threading
 from collections.abc import Callable, Coroutine
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,8 @@ RETRY_WAITS = (2, 4)
 STABLECOINS_WAITS = (86400, 3600)
 MARKETS, STABLECOINS = "top 100", "stablecoins"
 BOTH = (MARKETS, STABLECOINS)
+# Os pedidos de histórico são contados à parte das duas coletas.
+HISTORIES = "histórico"
 
 BODY = json.dumps(
     [
@@ -51,7 +53,44 @@ Handler = (
 )
 
 
+def coin(rank: int, coin_id: str, market_cap: float) -> dict[str, object]:
+    return {
+        "market_cap_rank": rank,
+        "id": coin_id,
+        "symbol": coin_id[:3],
+        "name": coin_id,
+        "current_price": 1.0,
+        "market_cap": market_cap,
+        "price_change_percentage_24h": None,
+    }
+
+
+# A excluída e a stablecoin valem mais que o ethereum: se passassem pela seleção,
+# seriam pedidas antes dele.
+MIXED_BODY = json.dumps(
+    [
+        coin(1, "bitcoin", 1000.0),
+        coin(2, "wrapped-bitcoin", 900.0),
+        coin(3, "tether", 800.0),
+        coin(4, "ethereum", 700.0),
+    ]
+)
+TODAY_MS = int(datetime(2026, 12, 31, tzinfo=UTC).timestamp()) * 1000
+CHART = json.dumps({"prices": [[TODAY_MS, 2.0]]})
+
+
+def mixed_reply(request: httpx2.Request) -> httpx2.Response:
+    name = collection_of(request)
+    if name == HISTORIES:
+        return httpx2.Response(200, text=CHART)
+    if name == STABLECOINS:
+        return httpx2.Response(200, text=json.dumps([{"id": "tether"}]))
+    return httpx2.Response(200, text=MIXED_BODY)
+
+
 def collection_of(request: httpx2.Request) -> str:
+    if request.url.path.endswith("/market_chart"):
+        return HISTORIES
     category = request.url.params.get("category")
     return STABLECOINS if category == "stablecoins" else MARKETS
 
@@ -73,6 +112,20 @@ class WatchedState(CollectionState):
             self.collected.set()
         elif name == "stablecoins_error":
             self.stablecoins_collected.set()
+
+
+class WatchedHistories(dict[str, dict[date, float]]):
+    """Avisa quando chegam os históricos esperados."""
+
+    def __init__(self, expected: int) -> None:
+        super().__init__()
+        self.expected = expected
+        self.complete = threading.Event()
+
+    def __setitem__(self, key: str, value: dict[date, float]) -> None:
+        super().__setitem__(key, value)
+        if len(self) == self.expected:
+            self.complete.set()
 
 
 class Clients:
@@ -102,10 +155,17 @@ class FakeSleep:
     """Repetições retornam na hora; a espera do intervalo bloqueia até o cancelamento.
 
     As primeiras `released` esperas do top 100 também retornam na hora, e a da
-    coleta `failing` levanta RuntimeError.
+    coleta `failing` levanta RuntimeError. Com `gate`, a primeira espera de cada
+    coleta retorna quando ele for acionado.
     """
 
-    def __init__(self, released: int = 0, failing: str | None = None) -> None:
+    def __init__(
+        self,
+        released: int = 0,
+        failing: str | None = None,
+        gate: asyncio.Event | None = None,
+    ) -> None:
+        self.gate = gate
         self.released = released
         self.failing = failing
         self.clients: Clients | None = None
@@ -131,6 +191,9 @@ class FakeSleep:
         if name == MARKETS and self.released:
             self.released -= 1
             return
+        if self.gate is not None and len(self.waits[name]) == 1:
+            await self.gate.wait()
+            return
         self.blocked[name].set()
         try:
             await asyncio.Event().wait()
@@ -144,6 +207,7 @@ def build_app(
     clients: Clients,
     settings: Settings = WITH_KEY,
     sleep: FakeSleep | None = None,
+    excluded_ids: frozenset[str] = frozenset(),
 ) -> FastAPI:
     sleep = sleep or FakeSleep()
     sleep.clients = clients
@@ -153,7 +217,7 @@ def build_app(
         client_factory=clients,
         clock=lambda: NOW,
         sleep=sleep,
-        excluded_ids=frozenset(),
+        excluded_ids=excluded_ids,
     )
 
 
@@ -174,8 +238,9 @@ def test_startup_collects_both_and_shutdown_closes_the_client() -> None:
     assert body["status"] == "ok"
     assert body["last_collections"]["markets"] == "2026-12-31T12:05:00Z"
     assert body["last_collections"]["stablecoins"] == "2026-12-31T12:05:00Z"
-    assert [r.url.path for r in requests] == ["/api/v3/coins/markets"] * 2
-    markets, stablecoins = sorted(requests, key=collection_of, reverse=True)
+    collections = [r for r in requests if collection_of(r) != HISTORIES]
+    assert [r.url.path for r in collections] == ["/api/v3/coins/markets"] * 2
+    markets, stablecoins = sorted(collections, key=collection_of, reverse=True)
     assert "category" not in markets.url.params
     assert markets.url.params["per_page"] == "100"
     assert stablecoins.url.params["category"] == "stablecoins"
@@ -220,32 +285,45 @@ def test_a_stuck_collection_does_not_hold_the_other_and_shutdown_cancels_both(
     assert clients.all_closed
 
 
-def test_both_collections_receive_the_same_notice_event(
+def test_the_three_tasks_receive_the_same_notice_event_and_the_excluded_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    received: dict[str, object] = {}
-    started = {name: threading.Event() for name in BOTH}
+    received: dict[str, tuple[object, ...]] = {}
+    names = (*BOTH, HISTORIES)
+    started = {name: threading.Event() for name in names}
+    excluded_ids = frozenset({"wrapped-bitcoin"})
 
     def fake(name: str) -> Callable[..., Coroutine[Any, Any, None]]:
         async def refresh(*args: object) -> None:
-            received[name] = args[-1]
+            received[name] = args
             started[name].set()
 
         return refresh
 
     monkeypatch.setattr("fabrica_api.app.refresh_top_markets", fake(MARKETS))
     monkeypatch.setattr("fabrica_api.app.refresh_stablecoins", fake(STABLECOINS))
+    monkeypatch.setattr("fabrica_api.app.refresh_histories", fake(HISTORIES))
     clients = Clients(lambda request: httpx2.Response(200, text=BODY))
+    app = build_app(CollectionState(), clients, excluded_ids=excluded_ids)
 
-    with TestClient(build_app(CollectionState(), clients)):
-        for name in BOTH:
+    with TestClient(app):
+        for name in names:
             assert started[name].wait(TIMEOUT)
 
-    assert isinstance(received[MARKETS], asyncio.Event)
-    assert received[MARKETS] is received[STABLECOINS]
+    wake_up = received[HISTORIES][-1]
+    assert isinstance(wake_up, asyncio.Event)
+    assert received[MARKETS][-1] is wake_up
+    assert received[STABLECOINS][-1] is wake_up
+    assert received[HISTORIES][-2] is excluded_ids
 
 
-def test_without_key_no_client_is_created() -> None:
+def test_without_key_no_client_is_created(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[object, ...]] = []
+
+    async def refresh(*args: object) -> None:
+        calls.append(args)
+
+    monkeypatch.setattr("fabrica_api.app.refresh_histories", refresh)
     clients = Clients(lambda request: httpx2.Response(200, text=BODY))
     sleep = FakeSleep()
     app = build_app(CollectionState(), clients, Settings(), sleep)
@@ -257,8 +335,84 @@ def test_without_key_no_client_is_created() -> None:
         "Chave ausente: defina a variável COINGECKO_API_KEY e reinicie."
     )
     assert clients.created == []
+    assert calls == []
     assert sleep.waits == {MARKETS: [], STABLECOINS: []}
     assert sleep.retries == []
+
+
+def test_only_bitcoin_and_the_selected_coins_have_their_histories_fetched() -> None:
+    requests: list[httpx2.Request] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return mixed_reply(request)
+
+    state = CollectionState()
+    histories = state.histories = WatchedHistories(expected=2)
+    app = build_app(state, Clients(reply), excluded_ids=frozenset({"wrapped-bitcoin"}))
+
+    with TestClient(app):
+        assert histories.complete.wait(TIMEOUT)
+
+    charts = [r for r in requests if collection_of(r) == HISTORIES]
+    assert [r.url.path for r in charts] == [
+        "/api/v3/coins/bitcoin/market_chart",
+        "/api/v3/coins/ethereum/market_chart",
+    ]
+    assert {r.headers["x-cg-demo-api-key"] for r in charts} == {"chave-falsa"}
+    closes = {NOW.date(): 2.0}
+    assert state.histories == {"bitcoin": closes, "ethereum": closes}
+
+
+def test_a_stuck_history_does_not_hold_the_collections() -> None:
+    requests: list[str] = []
+    gate = asyncio.Event()
+    sleep = FakeSleep(gate=gate)
+
+    async def reply(request: httpx2.Request) -> httpx2.Response:
+        requests.append(collection_of(request))
+        if collection_of(request) == HISTORIES:
+            # Só agora, com o histórico preso, as duas coletas são liberadas.
+            gate.set()
+            await asyncio.Event().wait()
+        return mixed_reply(request)
+
+    app = build_app(CollectionState(), Clients(reply), sleep=sleep)
+
+    with TestClient(app):
+        # Cada coleta só chega à segunda espera depois de terminar de novo.
+        for name in BOTH:
+            assert sleep.blocked[name].wait(TIMEOUT)
+
+    assert requests.count(MARKETS) == 2
+    assert requests.count(STABLECOINS) == 2
+    assert requests.count(HISTORIES) == 1
+
+
+def test_shutdown_cancels_a_stuck_history_before_closing_the_client() -> None:
+    started = threading.Event()
+    sleep = FakeSleep()
+
+    async def reply(request: httpx2.Request) -> httpx2.Response:
+        if collection_of(request) != HISTORIES:
+            return mixed_reply(request)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            sleep.record_cancel(HISTORIES)
+            raise
+        raise AssertionError("o evento nunca é liberado")
+
+    clients = Clients(reply)
+
+    with TestClient(build_app(CollectionState(), clients, sleep=sleep)):
+        assert started.wait(TIMEOUT)
+        assert HISTORIES not in sleep.cancelled
+        assert clients.all_open
+
+    assert sleep.cancelled[HISTORIES] is True
+    assert clients.all_closed
 
 
 def test_the_collection_repeats_after_the_configured_interval() -> None:
@@ -283,7 +437,7 @@ def test_a_transient_failure_is_retried_with_the_injected_sleep() -> None:
     statuses = iter([503, 200])
 
     def reply(request: httpx2.Request) -> httpx2.Response:
-        status = 200 if collection_of(request) == STABLECOINS else next(statuses)
+        status = next(statuses) if collection_of(request) == MARKETS else 200
         return httpx2.Response(status, text=BODY)
 
     clients, state, sleep = Clients(reply), WatchedState(), FakeSleep()
