@@ -1,5 +1,6 @@
 """Coleta de dados do CoinGecko para o estado em memória."""
 
+import asyncio
 import logging
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -252,6 +253,32 @@ async def fetch_history_round(
         clock(),
     )
     await fetch_and_record_histories(state, client, api_key, clock, sleep, coin_ids)
+
+
+async def refresh_histories(
+    state: CollectionState,
+    client: httpx2.AsyncClient,
+    api_key: SecretStr,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], Awaitable[None]],
+    excluded_ids: AbstractSet[str],
+    wake_up: asyncio.Event,
+) -> None:
+    """Executa uma rodada de históricos a cada aviso, até ser cancelado.
+
+    Os avisos recebidos durante uma rodada geram só mais uma, logo depois. Uma
+    exceção inesperada vai para o log e o laço segue, sem tentar de novo por conta
+    própria. O cliente é de quem chama.
+    """
+    while True:
+        await wake_up.wait()
+        # Limpar antes da rodada preserva os avisos que chegarem durante ela.
+        wake_up.clear()
+        # Sem campo no estado para a falha da rodada: a mensagem é descartada.
+        await _run_guarded(
+            fetch_history_round(state, client, api_key, clock, sleep, excluded_ids),
+            "histórico",
+        )
 
 
 async def _run_guarded(collection: Awaitable[None], label: str) -> str | None:
