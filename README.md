@@ -40,7 +40,8 @@ As variáveis são lidas do ambiente do processo; nenhum arquivo `.env` é carre
 
 O arquivo [fabrica_api/excluded_ids.json](fabrica_api/excluded_ids.json) lista os ids do
 CoinGecko de moedas embrulhadas ou em staking, a deixar fora da seleção para a
-correlação. A função `load_excluded_ids` trata arquivo ausente ou inválido como erro.
+correlação. O serviço lê o arquivo ao subir, com ou sem a chave; se ele estiver ausente ou
+for inválido, o serviço não sobe.
 
 ## Rodar
 

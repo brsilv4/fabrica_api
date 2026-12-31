@@ -5,6 +5,7 @@ import json
 import threading
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx2
@@ -15,6 +16,7 @@ from pydantic import SecretStr
 
 from fabrica_api.app import create_app, create_app_from_env
 from fabrica_api.config import Settings
+from fabrica_api.selection import ExcludedIdsError, load_excluded_ids
 from fabrica_api.state import CollectionState
 
 WITH_KEY = Settings(api_key=SecretStr("chave-falsa"))
@@ -151,6 +153,7 @@ def build_app(
         client_factory=clients,
         clock=lambda: NOW,
         sleep=sleep,
+        excluded_ids=frozenset(),
     )
 
 
@@ -385,3 +388,70 @@ def test_app_from_env_collects_with_the_real_parts(
     assert collected_at.endswith("Z")
     assert before <= datetime.fromisoformat(collected_at) <= datetime.now(UTC)
     assert clients.all_closed
+
+
+def test_app_from_env_hands_the_excluded_ids_file_to_the_app(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    received: dict[str, object] = {}
+
+    def fake(*args: object, **kwargs: object) -> FastAPI:
+        received.update(kwargs)
+        return FastAPI()
+
+    monkeypatch.delenv("REFRESH_SECONDS", raising=False)
+    monkeypatch.setattr("fabrica_api.app.create_app", fake)
+
+    create_app_from_env()
+
+    assert received["excluded_ids"] == load_excluded_ids()
+
+
+def test_the_excluded_ids_are_loaded_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def counting(*args: object, **kwargs: object) -> frozenset[str]:
+        calls.append((args, kwargs))
+        return frozenset({"wrapped-bitcoin"})
+
+    monkeypatch.delenv("COINGECKO_API_KEY", raising=False)
+    monkeypatch.delenv("REFRESH_SECONDS", raising=False)
+    monkeypatch.setattr("fabrica_api.app.load_excluded_ids", counting)
+
+    with TestClient(create_app_from_env()) as client:
+        client.get("/health")
+
+    assert calls == [((), {})]
+
+
+@pytest.mark.parametrize("api_key", [None, "chave-falsa"])
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (None, "ids excluídos: arquivo ausente ou ilegível"),
+        ("[]", "ids excluídos: lista vazia"),
+    ],
+)
+def test_a_bad_excluded_ids_file_stops_the_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    api_key: str | None,
+    content: str | None,
+    message: str,
+) -> None:
+    path = tmp_path / "excluded_ids.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    if api_key is None:
+        monkeypatch.delenv("COINGECKO_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("COINGECKO_API_KEY", api_key)
+    monkeypatch.delenv("REFRESH_SECONDS", raising=False)
+    monkeypatch.setattr(
+        "fabrica_api.app.load_excluded_ids", lambda: load_excluded_ids(path)
+    )
+
+    with pytest.raises(ExcludedIdsError, match=message):
+        create_app_from_env()

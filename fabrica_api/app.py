@@ -3,6 +3,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -13,6 +14,7 @@ from fabrica_api.coins_response import CoinsResponse, build_coins
 from fabrica_api.collection import refresh_stablecoins, refresh_top_markets
 from fabrica_api.config import Settings
 from fabrica_api.health import Health, build_health, unavailable_reason
+from fabrica_api.selection import load_excluded_ids
 from fabrica_api.state import CollectionState
 
 
@@ -23,6 +25,7 @@ def create_app(
     client_factory: Callable[[], httpx2.AsyncClient],
     clock: Callable[[], datetime],
     sleep: Callable[[float], Awaitable[None]],
+    excluded_ids: AbstractSet[str],
 ) -> FastAPI:
     """Monta a aplicação; o cliente criado pela fábrica é fechado no encerramento."""
 
@@ -89,4 +92,5 @@ def create_app_from_env() -> FastAPI:
         client_factory=httpx2.AsyncClient,
         clock=lambda: datetime.now(UTC),
         sleep=asyncio.sleep,
+        excluded_ids=load_excluded_ids(),
     )
