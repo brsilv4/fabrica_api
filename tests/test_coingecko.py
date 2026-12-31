@@ -6,7 +6,11 @@ import httpx2
 import pytest
 from pydantic import SecretStr
 
-from fabrica_api.coingecko import CoinGeckoError, fetch_top_markets
+from fabrica_api.coingecko import (
+    CoinGeckoError,
+    fetch_stablecoin_ids,
+    fetch_top_markets,
+)
 from fabrica_api.coins import Coin, MarketsFormatError
 
 KEY = SecretStr("chave-falsa")
@@ -328,3 +332,163 @@ async def test_every_attempt_sends_the_same_url_and_key() -> None:
     assert [request.headers["x-cg-demo-api-key"] for request in script.requests] == [
         "chave-falsa"
     ] * 3
+
+
+STABLE_BODY = json.dumps(
+    [
+        {"id": "tether", "market_cap_rank": None},
+        {"id": "usd-coin"},
+        {"id": "tether"},
+    ]
+)
+STABLE_IDS = {"tether", "usd-coin"}
+
+
+def stable_ok() -> httpx2.Response:
+    return httpx2.Response(200, text=STABLE_BODY)
+
+
+async def fetch_stable(
+    handler: Handler,
+    sleep: FakeSleep | None = None,
+    *,
+    follow_redirects: bool = False,
+) -> set[str]:
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler), follow_redirects=follow_redirects
+    ) as client:
+        return await fetch_stablecoin_ids(client, KEY, sleep or FakeSleep())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body", "ids"), [(STABLE_BODY, STABLE_IDS), ("[]", set[str]())]
+)
+async def test_stablecoins_returns_the_set_of_ids(body: str, ids: set[str]) -> None:
+    assert await fetch_stable(Script(httpx2.Response(200, text=body))) == ids
+
+
+@pytest.mark.anyio
+async def test_stablecoins_makes_one_request_with_the_key_in_the_header() -> None:
+    script = Script(stable_ok())
+
+    await fetch_stable(script)
+
+    (request,) = script.requests
+    assert request.method == "GET"
+    assert str(request.url.copy_with(query=None)) == (
+        "https://api.coingecko.com/api/v3/coins/markets"
+    )
+    assert sorted(request.url.params.multi_items()) == [
+        ("category", "stablecoins"),
+        ("order", "market_cap_desc"),
+        ("page", "1"),
+        ("per_page", "250"),
+        ("vs_currency", "usd"),
+    ]
+    assert request.headers["x-cg-demo-api-key"] == "chave-falsa"
+    assert "chave-falsa" not in str(request.url)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure",
+    [error(429), error(503), httpx2.ConnectError, httpx2.ReadTimeout],
+)
+async def test_stablecoins_transient_failure_is_retried(failure: Step) -> None:
+    script, sleep = Script(failure, stable_ok()), FakeSleep()
+
+    assert await fetch_stable(script, sleep) == STABLE_IDS
+    assert len(script.requests) == 2
+    assert sleep.waits == [2]
+
+
+@pytest.mark.anyio
+async def test_stablecoins_persistent_500_gives_up_after_three_attempts() -> None:
+    script, sleep = Script(error(500)), FakeSleep()
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch_stable(script, sleep)
+
+    assert str(caught.value) == "stablecoins: HTTP 500"
+    assert len(script.requests) == 3
+    assert sleep.waits == [2, 4]
+
+
+@pytest.mark.anyio
+async def test_stablecoins_uses_a_short_retry_after() -> None:
+    sleep = FakeSleep()
+
+    await fetch_stable(Script(error(429, "7"), stable_ok()), sleep)
+
+    assert sleep.waits == [7]
+
+
+@pytest.mark.anyio
+async def test_stablecoins_gives_up_on_a_long_retry_after() -> None:
+    script, sleep = Script(error(429, "61"), stable_ok()), FakeSleep()
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch_stable(script, sleep)
+
+    assert str(caught.value) == "stablecoins: HTTP 429"
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [401, 302])
+async def test_stablecoins_permanent_status_is_not_retried(status: int) -> None:
+    reply = httpx2.Response(status, headers={"Location": "https://example.com/"})
+    script, sleep = Script(reply, stable_ok()), FakeSleep()
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch_stable(script, sleep, follow_redirects=True)
+
+    assert str(caught.value) == f"stablecoins: HTTP {status}"
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("error_type", "message"),
+    [
+        (httpx2.ReadTimeout, "stablecoins: tempo esgotado"),
+        (httpx2.ConnectError, "stablecoins: falha de rede"),
+        (httpx2.DecodingError, "stablecoins: falha de rede"),
+    ],
+)
+async def test_stablecoins_request_failure_does_not_show_the_key(
+    error_type: type[httpx2.RequestError], message: str
+) -> None:
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch_stable(Script(error_type))
+
+    assert str(caught.value) == message
+    assert "chave-falsa" not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        ('[{"id": "a"}, {"name": "valor-recebido"}]', ": item 1, campo id"),
+        ('[{"id": 987654321}]', ": item 0, campo id"),
+        ('{"error": "valor-recebido"}', ""),
+    ],
+)
+async def test_stablecoins_body_out_of_format_is_refused_once(
+    body: str, detail: str
+) -> None:
+    script, sleep = Script(httpx2.Response(200, text=body), stable_ok()), FakeSleep()
+
+    with pytest.raises(MarketsFormatError) as caught:
+        await fetch_stable(script, sleep)
+
+    assert str(caught.value) == f"stablecoins: resposta fora do formato{detail}"
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+    shown = "".join(traceback.format_exception(caught.value))
+    assert "valor-recebido" not in shown
+    assert "987654321" not in shown

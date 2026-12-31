@@ -20,17 +20,35 @@ class Coin(BaseModel):
     )
 
 
+class _CoinId(BaseModel):
+    """Só o id; os outros campos do item são ignorados."""
+
+    model_config = ConfigDict(strict=True)
+
+    id: str
+
+
 class MarketsFormatError(ValueError):
     """Resposta de /coins/markets fora do formato. A mensagem pode sair em /health."""
 
 
 _MARKETS = TypeAdapter(list[Coin])
+_COIN_IDS = TypeAdapter(list[_CoinId])
 
 
 def parse_markets(body: str | bytes) -> list[Coin]:
     """Converte o corpo cru da resposta, na ordem recebida; um item ruim recusa tudo."""
     try:
         return _MARKETS.validate_json(body)
+    except ValidationError as error:
+        # `from None`: o texto do ValidationError repete o valor recebido.
+        raise MarketsFormatError(_describe(error)) from None
+
+
+def parse_coin_ids(body: str | bytes) -> set[str]:
+    """Lê só os ids do corpo cru, sem repetição; um item ruim recusa tudo."""
+    try:
+        return {coin.id for coin in _COIN_IDS.validate_json(body)}
     except ValidationError as error:
         # `from None`: o texto do ValidationError repete o valor recebido.
         raise MarketsFormatError(_describe(error)) from None
