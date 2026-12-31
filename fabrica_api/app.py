@@ -1,16 +1,52 @@
 """Montagem da aplicação FastAPI."""
 
+import asyncio
 import os
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
+import httpx2
 from fastapi import FastAPI
 
+from fabrica_api.collection import collect_top_markets
 from fabrica_api.config import Settings
 from fabrica_api.health import Health, build_health
 from fabrica_api.state import CollectionState
 
 
-def create_app(settings: Settings, state: CollectionState) -> FastAPI:
-    app = FastAPI(title="fabrica_api")
+def create_app(
+    settings: Settings,
+    state: CollectionState,
+    *,
+    client_factory: Callable[[], httpx2.AsyncClient],
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], Awaitable[None]],
+) -> FastAPI:
+    """Monta a aplicação; o cliente criado pela fábrica é fechado no encerramento."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        api_key = settings.api_key
+        if api_key is None:
+            yield
+            return
+        async with client_factory() as client:
+            # Em tarefa de fundo: a subida não espera a coleta.
+            task = asyncio.create_task(
+                collect_top_markets(state, client, api_key, clock, sleep)
+            )
+            try:
+                yield
+            finally:
+                task.cancel()
+                # wait não levanta o CancelledError da tarefa cancelada aqui.
+                await asyncio.wait([task])
+                # Uma exceção inesperada da coleta reaparece agora.
+                if not task.cancelled():
+                    task.result()
+
+    app = FastAPI(title="fabrica_api", lifespan=lifespan)
 
     @app.get("/health")
     async def health() -> Health:
@@ -21,4 +57,10 @@ def create_app(settings: Settings, state: CollectionState) -> FastAPI:
 
 def create_app_from_env() -> FastAPI:
     """Ponto de entrada do uvicorn; o único lugar que lê os.environ."""
-    return create_app(Settings.from_env(os.environ), CollectionState())
+    return create_app(
+        Settings.from_env(os.environ),
+        CollectionState(),
+        client_factory=httpx2.AsyncClient,
+        clock=lambda: datetime.now(UTC),
+        sleep=asyncio.sleep,
+    )

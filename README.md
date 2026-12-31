@@ -4,8 +4,9 @@ API HTTP somente leitura que acompanha as 100 maiores criptomoedas, com dados do
 CoinGecko, e calcula a correlação das 10 maiores com o Bitcoin. A spec completa está
 em [docs/app_spec.md](docs/app_spec.md).
 
-Pronto até aqui: a fundação, com `GET /health`. Ainda não há coleta de dados, então
-`/health` responde `unavailable` mesmo com a chave definida.
+Pronto até aqui: a fundação, com `GET /health`, e a coleta do top 100 na subida. Com a
+chave definida, o serviço busca o top 100 uma vez, em segundo plano, e `/health` passa a
+`ok`; se a busca falhar, `last_error` diz o motivo. Ainda não há repetição periódica.
 
 ## Instalar
 
