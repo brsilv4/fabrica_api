@@ -217,6 +217,31 @@ def test_a_stuck_collection_does_not_hold_the_other_and_shutdown_cancels_both(
     assert clients.all_closed
 
 
+def test_both_collections_receive_the_same_notice_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    received: dict[str, object] = {}
+    started = {name: threading.Event() for name in BOTH}
+
+    def fake(name: str) -> Callable[..., Coroutine[Any, Any, None]]:
+        async def refresh(*args: object) -> None:
+            received[name] = args[-1]
+            started[name].set()
+
+        return refresh
+
+    monkeypatch.setattr("fabrica_api.app.refresh_top_markets", fake(MARKETS))
+    monkeypatch.setattr("fabrica_api.app.refresh_stablecoins", fake(STABLECOINS))
+    clients = Clients(lambda request: httpx2.Response(200, text=BODY))
+
+    with TestClient(build_app(CollectionState(), clients)):
+        for name in BOTH:
+            assert started[name].wait(TIMEOUT)
+
+    assert isinstance(received[MARKETS], asyncio.Event)
+    assert received[MARKETS] is received[STABLECOINS]
+
+
 def test_without_key_no_client_is_created() -> None:
     clients = Clients(lambda request: httpx2.Response(200, text=BODY))
     sleep = FakeSleep()

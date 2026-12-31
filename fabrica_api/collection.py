@@ -86,11 +86,13 @@ async def refresh_top_markets(
     clock: Callable[[], datetime],
     sleep: Callable[[float], Awaitable[None]],
     refresh_seconds: float,
+    wake_up: asyncio.Event,
 ) -> None:
     """Coleta o top 100 repetidamente, até ser cancelado.
 
     O intervalo conta do fim de uma coleta. Uma exceção inesperada na coleta mantém
-    os dados, vai para `last_error` e para o log, e o laço segue.
+    os dados, vai para `last_error` e para o log, e o laço segue. Ao fim de cada
+    coleta, com ou sem falha, aciona `wake_up`, que quem consome limpa.
     """
     while True:
         message = await _run_guarded(
@@ -98,6 +100,7 @@ async def refresh_top_markets(
         )
         if message is not None:
             state.last_error = message
+        wake_up.set()
         await sleep(refresh_seconds)
 
 
@@ -153,12 +156,14 @@ async def refresh_stablecoins(
     api_key: SecretStr,
     clock: Callable[[], datetime],
     sleep: Callable[[float], Awaitable[None]],
+    wake_up: asyncio.Event,
 ) -> None:
     """Coleta as stablecoins repetidamente, até ser cancelado.
 
     A espera conta do fim da coleta e segue `daily_retry_wait`. Uma exceção
     inesperada na coleta mantém os dados, vai para `stablecoins_error` e para o
-    log, conta como falha, e o laço segue.
+    log, conta como falha, e o laço segue. Ao fim de cada coleta, com ou sem falha,
+    aciona `wake_up`, que quem consome limpa.
     """
     failures = 0
     while True:
@@ -168,6 +173,7 @@ async def refresh_stablecoins(
         if message is not None:
             state.stablecoins_error = message
         failures = 0 if state.stablecoins_error is None else failures + 1
+        wake_up.set()
         await sleep(daily_retry_wait(failures))
 
 
