@@ -1,8 +1,14 @@
 import json
+from datetime import date
 
 import pytest
 
-from fabrica_api.coins import Coin, MarketsFormatError, parse_markets
+from fabrica_api.coins import (
+    Coin,
+    MarketsFormatError,
+    parse_daily_closes,
+    parse_markets,
+)
 
 FIELDS = (
     "market_cap_rank",
@@ -150,3 +156,13 @@ def test_message_points_to_the_first_problem_without_repeating_the_value() -> No
     assert message == "resposta fora do formato: item 1, campo current_price"
     assert "valor-secreto" not in message
     assert len(message) <= 120
+
+
+def test_daily_closes_accepts_integer_price_and_the_limits_of_the_instant() -> None:
+    body = '{"prices": [[0, 5], [253402300799999, 1.0]], "market_caps": null}'
+
+    assert parse_daily_closes(body) == {date(1970, 1, 1): 5.0}
+
+
+def test_daily_closes_of_an_empty_list_is_empty() -> None:
+    assert parse_daily_closes('{"prices": []}') == {}
