@@ -2,8 +2,8 @@
 
 import logging
 import traceback
-from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import UTC, date, datetime
 
 import httpx2
 from pydantic import SecretStr
@@ -108,6 +108,40 @@ def daily_retry_wait(failures: int) -> float:
         return _DAY_SECONDS
     # Com seis falhas a potência já passa de um dia; o teto evita que ela cresça.
     return min(_HOUR_SECONDS * 2 ** min(failures - 1, 5), _DAY_SECONDS)
+
+
+def histories_to_fetch(
+    coin_ids: Sequence[str],
+    histories: Mapping[str, Mapping[date, float]],
+    last_attempts: Mapping[str, datetime],
+    failures: Mapping[str, int],
+    now: datetime,
+) -> list[str]:
+    """Ids que precisam de busca de histórico agora, na ordem recebida, sem repetir.
+
+    Fica de fora quem já tem o fechamento da data de `now` em UTC. Os demais entram
+    se nunca foram tentados, se não têm falhas ou se já cumpriram, desde a última
+    tentativa, a espera de `daily_retry_wait`. A virada do dia não zera as falhas.
+
+    Quem registra as tentativas deve contar como falha a que terminou sem o
+    fechamento do dia; sem isso, o id volta a ser pedido sem espera.
+    """
+    today = now.astimezone(UTC).date()
+    due: list[str] = []
+    # dict.fromkeys tira as repetições e mantém a ordem.
+    for coin_id in dict.fromkeys(coin_ids):
+        if today in histories.get(coin_id, {}):
+            continue
+        attempt = last_attempts.get(coin_id)
+        count = failures.get(coin_id, 0)
+        # Sem falhas não há espera: daily_retry_wait(0) é o intervalo de um dia.
+        if (
+            attempt is None
+            or count == 0
+            or (now - attempt).total_seconds() >= daily_retry_wait(count)
+        ):
+            due.append(coin_id)
+    return due
 
 
 async def refresh_stablecoins(
