@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import httpx2
@@ -7,7 +8,7 @@ import pytest
 from pydantic import SecretStr
 
 from fabrica_api.coins import Coin
-from fabrica_api.collection import collect_top_markets
+from fabrica_api.collection import collect_top_markets, refresh_top_markets
 from fabrica_api.state import CollectionState
 
 KEY = SecretStr("chave-falsa")
@@ -155,3 +156,94 @@ async def test_unexpected_exception_propagates_and_changes_nothing() -> None:
         await collect(state, broken)
 
     assert state == state_with_data()
+
+
+class StopLoop(Exception):
+    """Encerra o laço de dentro da espera falsa."""
+
+
+class IntervalSleep:
+    """Na última espera do intervalo pedida, levanta StopLoop."""
+
+    def __init__(
+        self, interval: float, rounds: int, on_interval: Callable[[], None]
+    ) -> None:
+        self.interval = interval
+        self.rounds = rounds
+        self.on_interval = on_interval
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        if seconds != self.interval:
+            return
+        self.on_interval()
+        if self.waits.count(self.interval) == self.rounds:
+            raise StopLoop
+
+
+async def refresh(
+    state: CollectionState,
+    handler: Handler,
+    sleep: IntervalSleep,
+    clock: Callable[[], datetime] = lambda: NOW,
+) -> None:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        await refresh_top_markets(state, client, KEY, clock, sleep, sleep.interval)
+
+
+@pytest.mark.anyio
+async def test_the_loop_alternates_collection_and_interval_wait() -> None:
+    replies = Replies(200)
+    requests_at_wait: list[int] = []
+    sleep = IntervalSleep(
+        600, 3, lambda: requests_at_wait.append(len(replies.requests))
+    )
+
+    with pytest.raises(StopLoop):
+        await refresh(CollectionState(), replies, sleep)
+
+    assert requests_at_wait == [1, 2, 3]
+    assert sleep.waits == [600, 600, 600]
+
+
+@pytest.mark.anyio
+async def test_the_interval_counts_from_the_end_of_the_collection() -> None:
+    sleep = IntervalSleep(600, 1, lambda: None)
+
+    with pytest.raises(StopLoop):
+        await refresh(CollectionState(), Replies(503, 503, 200), sleep)
+
+    assert sleep.waits == [2, 4, 600]
+
+
+@pytest.mark.anyio
+async def test_the_loop_survives_a_known_failure_and_recovers() -> None:
+    state = CollectionState()
+    snapshots: list[CollectionState] = []
+    times = iter([BEFORE, NOW])
+    sleep = IntervalSleep(600, 3, lambda: snapshots.append(replace(state)))
+
+    with pytest.raises(StopLoop):
+        await refresh(state, Replies(200, 401, 200), sleep, lambda: next(times))
+
+    first, failed, recovered = snapshots
+    assert first.markets is not None
+    assert first.markets_at == BEFORE
+    assert failed == replace(first, last_error="top 100: HTTP 401")
+    assert recovered.markets_at == NOW
+    assert recovered.markets is not first.markets
+    assert recovered.last_error is None
+
+
+@pytest.mark.anyio
+async def test_an_unexpected_exception_leaves_the_loop_without_waiting() -> None:
+    sleep = IntervalSleep(600, 1, lambda: None)
+
+    def broken(request: httpx2.Request) -> httpx2.Response:
+        raise RuntimeError("inesperado")
+
+    with pytest.raises(RuntimeError):
+        await refresh(CollectionState(), broken, sleep)
+
+    assert sleep.waits == []

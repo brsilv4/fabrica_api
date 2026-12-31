@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 import httpx2
 from fastapi import FastAPI
 
-from fabrica_api.collection import collect_top_markets
+from fabrica_api.collection import refresh_top_markets
 from fabrica_api.config import Settings
 from fabrica_api.health import Health, build_health
 from fabrica_api.state import CollectionState
@@ -34,7 +34,9 @@ def create_app(
         async with client_factory() as client:
             # Em tarefa de fundo: a subida não espera a coleta.
             task = asyncio.create_task(
-                collect_top_markets(state, client, api_key, clock, sleep)
+                refresh_top_markets(
+                    state, client, api_key, clock, sleep, settings.refresh_seconds
+                )
             )
             try:
                 yield

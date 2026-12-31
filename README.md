@@ -5,8 +5,10 @@ CoinGecko, e calcula a correlação das 10 maiores com o Bitcoin. A spec complet
 em [docs/app_spec.md](docs/app_spec.md).
 
 Pronto até aqui: a fundação, com `GET /health`, e a coleta do top 100 na subida. Com a
-chave definida, o serviço busca o top 100 uma vez, em segundo plano, e `/health` passa a
-`ok`; se a busca falhar, `last_error` diz o motivo. Ainda não há repetição periódica.
+chave definida, o serviço busca o top 100 em segundo plano e `/health` passa a `ok`;
+depois espera `REFRESH_SECONDS` e busca de novo, até ser encerrado. Se uma busca falhar,
+`last_error` diz o motivo, os últimos dados bons são mantidos e a próxima tentativa vem
+após o intervalo.
 
 ## Instalar
 
@@ -22,7 +24,7 @@ python3 -m venv --clear .venv
 | Variável | Padrão | Para que serve |
 |---|---|---|
 | `COINGECKO_API_KEY` | nenhum | Chave do plano Demo do CoinGecko. Sem ela o serviço sobe e `/health` explica o que falta |
-| `REFRESH_SECONDS` | `300` | Intervalo entre as coletas do top 100, em segundos inteiros. Valor inválido impede o serviço de subir. Abaixo de uns 280 s, a cota mensal do plano Demo não basta |
+| `REFRESH_SECONDS` | `300` | Intervalo entre as coletas do top 100, em segundos inteiros, contado do fim de uma coleta ao início da seguinte. Valor inválido impede o serviço de subir. Abaixo de uns 280 s, a cota mensal do plano Demo não basta |
 
 As variáveis são lidas do ambiente do processo; nenhum arquivo é carregado.
 
