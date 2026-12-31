@@ -58,6 +58,7 @@ def build_client(
         client_factory=forbidden_client,
         clock=lambda: now,
         sleep=asyncio.sleep,
+        excluded_ids=frozenset(),
     )
     return TestClient(app)
 

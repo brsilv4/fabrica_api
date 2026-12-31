@@ -22,6 +22,7 @@ def build_app(settings: Settings, state: CollectionState) -> FastAPI:
         client_factory=httpx2.AsyncClient,
         clock=lambda: datetime(2026, 12, 31, tzinfo=UTC),
         sleep=asyncio.sleep,
+        excluded_ids=frozenset(),
     )
 
 
