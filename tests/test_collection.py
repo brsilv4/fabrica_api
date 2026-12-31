@@ -237,13 +237,54 @@ async def test_the_loop_survives_a_known_failure_and_recovers() -> None:
 
 
 @pytest.mark.anyio
-async def test_an_unexpected_exception_leaves_the_loop_without_waiting() -> None:
+async def test_the_loop_survives_an_unexpected_exception_and_recovers() -> None:
+    state = CollectionState()
+    snapshots: list[CollectionState] = []
+    times = iter([BEFORE, NOW])
+    sleep = IntervalSleep(600, 3, lambda: snapshots.append(replace(state)))
+    calls: list[httpx2.Request] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request)
+        if len(calls) == 2:
+            raise RuntimeError("inesperado")
+        return httpx2.Response(200, text=BODY)
+
+    with pytest.raises(StopLoop):
+        await refresh(state, reply, sleep, lambda: next(times))
+
+    first, failed, recovered = snapshots
+    assert first.markets is not None
+    assert first.markets_at == BEFORE
+    assert failed == replace(first, last_error="top 100: erro inesperado")
+    assert failed.markets is first.markets
+    assert recovered.markets_at == NOW
+    assert recovered.markets is not first.markets
+    assert recovered.last_error is None
+    assert sleep.waits == [600, 600, 600]
+
+
+@pytest.mark.anyio
+async def test_an_unexpected_exception_is_logged_without_its_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state = CollectionState()
     sleep = IntervalSleep(600, 1, lambda: None)
 
-    def broken(request: httpx2.Request) -> httpx2.Response:
-        raise RuntimeError("inesperado")
+    def raise_with_secret(request: httpx2.Request) -> httpx2.Response:
+        cause = ValueError("causa com chave-falsa")
+        raise RuntimeError("falha com chave-falsa") from cause
 
-    with pytest.raises(RuntimeError):
-        await refresh(CollectionState(), broken, sleep)
+    with pytest.raises(StopLoop):
+        await refresh(state, raise_with_secret, sleep)
 
-    assert sleep.waits == []
+    (record,) = [r for r in caplog.records if r.levelname == "ERROR"]
+    message = record.getMessage()
+    assert "RuntimeError" in message
+    assert __file__ in message
+    assert "em raise_with_secret" in message
+    assert "em refresh_top_markets" in message
+    assert record.exc_info is None
+    assert "chave-falsa" not in caplog.text
+    assert all("chave-falsa" not in repr(vars(r)) for r in caplog.records)
+    assert state.last_error == "top 100: erro inesperado"

@@ -237,22 +237,21 @@ def test_a_refused_request_shows_in_last_error_and_the_service_stays_up() -> Non
     assert response.json()["last_error"] == "top 100: HTTP 401"
 
 
-def test_an_unexpected_exception_reappears_at_shutdown() -> None:
-    raised = threading.Event()
-
+def test_an_unexpected_exception_keeps_the_loop_and_shutdown_is_clean() -> None:
     def broken(request: httpx2.Request) -> httpx2.Response:
-        raised.set()
         raise RuntimeError("inesperado")
 
     clients = Clients(broken)
-    statuses: list[int] = []
+    sleep = FakeSleep()
 
-    with pytest.raises(RuntimeError, match="inesperado"):
-        with TestClient(build_app(CollectionState(), clients)) as client:
-            assert raised.wait(TIMEOUT)
-            statuses.append(client.get("/health").status_code)
+    with TestClient(build_app(CollectionState(), clients, sleep=sleep)) as client:
+        assert sleep.blocked.wait(TIMEOUT)
+        response = client.get("/health")
 
-    assert statuses == [200]
+    assert response.status_code == 200
+    assert response.json()["last_error"] == "top 100: erro inesperado"
+    assert sleep.waits == [300]
+    assert sleep.cancelled.is_set()
     assert clients.all_closed
 
 

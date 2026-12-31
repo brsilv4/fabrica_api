@@ -44,7 +44,7 @@ def create_app(
                 task.cancel()
                 # wait não levanta o CancelledError da tarefa cancelada aqui.
                 await asyncio.wait([task])
-                # Uma exceção inesperada da coleta reaparece agora.
+                # O que ainda escapar do laço da coleta reaparece agora.
                 if not task.cancelled():
                     task.result()
 
