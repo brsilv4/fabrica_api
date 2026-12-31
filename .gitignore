@@ -1,0 +1,15 @@
+# Ambiente instalado
+/.venv/
+
+# Caches
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Segredos locais
+.env*
+
+# Área da fábrica: nunca vai para o Git
+/.factory/

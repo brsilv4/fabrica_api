@@ -1,0 +1,6 @@
+# Ferramentas de desenvolvimento. O lock é requirements-dev.txt e inclui a execução.
+-r requirements.txt
+mypy
+pip-tools
+pytest
+ruff

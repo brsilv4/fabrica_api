@@ -1,0 +1,4 @@
+# Dependências diretas de execução. O lock é requirements.txt (ver CLAUDE.md).
+fastapi
+httpx2
+uvicorn

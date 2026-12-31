@@ -1,0 +1,67 @@
+from datetime import UTC, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from fabrica_api.app import create_app, create_app_from_env
+from fabrica_api.config import Settings
+from fabrica_api.state import CollectionState
+
+WITH_KEY = Settings(api_key=SecretStr("chave-falsa"))
+
+
+def test_without_key_the_service_is_up_and_explains() -> None:
+    client = TestClient(create_app(Settings(), CollectionState()))
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "unavailable",
+        "reason": "Chave ausente: defina a variável COINGECKO_API_KEY e reinicie.",
+        "last_collections": {"markets": None, "stablecoins": None, "histories": None},
+        "last_error": None,
+    }
+
+
+def test_with_key_waits_for_the_first_collection() -> None:
+    client = TestClient(create_app(WITH_KEY, CollectionState()))
+
+    body = client.get("/health").json()
+
+    assert body["status"] == "unavailable"
+    assert body["reason"] == "Aguardando a primeira coleta do top 100."
+
+
+def test_reports_collections_and_last_error() -> None:
+    # O estado muda depois de a aplicação existir, como fará a coleta periódica.
+    state = CollectionState()
+    client = TestClient(create_app(WITH_KEY, state))
+    state.markets_at = datetime(2026, 12, 31, 12, 5, tzinfo=UTC)
+    state.stablecoins_at = datetime(2026, 12, 31, 0, 1, tzinfo=UTC)
+    state.last_error = "históricos: HTTP 503"
+
+    assert client.get("/health").json() == {
+        "status": "ok",
+        "reason": None,
+        "last_collections": {
+            "markets": "2026-12-31T12:05:00Z",
+            "stablecoins": "2026-12-31T00:01:00Z",
+            "histories": None,
+        },
+        "last_error": "históricos: HTTP 503",
+    }
+
+
+def test_app_from_env_uses_the_key_without_exposing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COINGECKO_API_KEY", "chave-falsa")
+    monkeypatch.delenv("REFRESH_SECONDS", raising=False)
+    client = TestClient(create_app_from_env())
+
+    response = client.get("/health")
+
+    assert response.json()["reason"] == "Aguardando a primeira coleta do top 100."
+    assert "chave-falsa" not in response.text

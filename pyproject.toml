@@ -1,0 +1,33 @@
+# Só configuração das ferramentas. Dependências: requirements.in e requirements-dev.in.
+
+[tool.ruff]
+target-version = "py314"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", # pycodestyle e pyflakes
+    "I",           # ordem dos imports
+    "UP",          # sintaxe atual do Python
+    "B",           # erros prováveis
+    "ASYNC",       # chamada bloqueante em código assíncrono
+    "DTZ",         # datetime sem fuso
+    "PGH",         # noqa e type: ignore sem código
+    "T20",         # print esquecido
+    "RUF",
+]
+
+[tool.mypy]
+python_version = "3.14"
+files = ["fabrica_api", "tests", "conftest.py"]
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+xfail_strict = true
+filterwarnings = ["error"]

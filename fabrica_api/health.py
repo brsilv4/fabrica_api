@@ -1,0 +1,44 @@
+"""Resposta de GET /health."""
+
+from typing import Literal
+
+from pydantic import AwareDatetime, BaseModel
+
+from fabrica_api.config import Settings
+from fabrica_api.state import CollectionState
+
+
+class LastCollections(BaseModel):
+    markets: AwareDatetime | None
+    stablecoins: AwareDatetime | None
+    histories: AwareDatetime | None
+
+
+class Health(BaseModel):
+    status: Literal["ok", "unavailable"]
+    # Explica o "unavailable"; None quando o status é "ok".
+    reason: str | None
+    last_collections: LastCollections
+    last_error: str | None
+
+
+def build_health(settings: Settings, state: CollectionState) -> Health:
+    reason = _unavailable_reason(settings, state)
+    return Health(
+        status="ok" if reason is None else "unavailable",
+        reason=reason,
+        last_collections=LastCollections(
+            markets=state.markets_at,
+            stablecoins=state.stablecoins_at,
+            histories=state.histories_at,
+        ),
+        last_error=state.last_error,
+    )
+
+
+def _unavailable_reason(settings: Settings, state: CollectionState) -> str | None:
+    if settings.api_key is None:
+        return "Chave ausente: defina a variável COINGECKO_API_KEY e reinicie."
+    if state.markets_at is None:
+        return "Aguardando a primeira coleta do top 100."
+    return None
