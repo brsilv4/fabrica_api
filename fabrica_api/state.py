@@ -23,6 +23,10 @@ class CollectionState:
     # Erro atual do histórico por id. Ainda não saem em /health; mesmo assim,
     # nunca podem conter a chave.
     history_errors: dict[str, str] = field(default_factory=dict)
+    # Fim da última tentativa de histórico por id, com ou sem sucesso.
+    history_attempts: dict[str, datetime] = field(default_factory=dict)
+    # Tentativas seguidas que terminaram sem o fechamento do dia; ausente é zero.
+    history_failures: dict[str, int] = field(default_factory=dict)
     # Erros atuais do top 100 e das stablecoins. Saem em /health como estão:
     # nunca podem conter a chave.
     last_error: str | None = None
