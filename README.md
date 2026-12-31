@@ -4,7 +4,8 @@ API HTTP somente leitura que acompanha as 100 maiores criptomoedas, com dados do
 CoinGecko, e calcula a correlação das 10 maiores com o Bitcoin. A spec completa está
 em [docs/app_spec.md](docs/app_spec.md).
 
-Pronto até aqui: a fundação, com `GET /health`, e a coleta do top 100 na subida. Com a
+Pronto até aqui: a fundação, com `GET /health`, `GET /coins` e as coletas do top 100,
+das stablecoins e dos históricos diários. Com a
 chave definida, o serviço busca o top 100 em segundo plano e `/health` passa a `ok`;
 depois espera `REFRESH_SECONDS` e busca de novo, até ser encerrado. Se uma busca falhar,
 `last_error` diz o motivo, os últimos dados bons são mantidos e a próxima tentativa vem
@@ -19,6 +20,16 @@ da última coleta sai em `last_collections.stablecoins` no `/health`, e o erro e
 `last_error`, como `stablecoins: …` (depois do erro do top 100, separados por `; `), sem
 mudar o `status`. Depois da primeira coleta bem-sucedida, `is_stablecoin` em `/coins`
 passa de `null` a `true` ou `false`.
+
+Os históricos diários são coletados em uma terceira tarefa, que não segura as outras
+duas. Ela não tem temporizador próprio: roda quando uma coleta do top 100 ou das
+stablecoins termina, com ou sem falha, e só se já houver o top 100 e a lista de
+stablecoins. Busca, uma moeda por vez, o histórico do BTC e o das moedas selecionadas
+para a correlação (as 10 maiores, sem stablecoins nem ids excluídos) que ainda não têm
+o fechamento do dia (UTC). A falha de uma moeda não impede as outras; a nova tentativa
+espera 1 h, dobrando até 24 h, e só acontece quando chega um aviso depois desse prazo.
+Os históricos e os erros deles ficam só em memória e ainda não aparecem em `/health` nem
+em rota alguma.
 
 ## Instalar
 
