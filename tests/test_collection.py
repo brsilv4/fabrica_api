@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 
 import httpx2
 import pytest
@@ -14,6 +14,7 @@ from fabrica_api.collection import (
     collect_stablecoins,
     collect_top_markets,
     daily_retry_wait,
+    histories_to_fetch,
     refresh_stablecoins,
     refresh_top_markets,
 )
@@ -669,3 +670,94 @@ async def test_cancellation_stops_the_stablecoins_loop(
     assert sleep.waits == []
     assert state == state_with_stablecoins()
     assert [r for r in caplog.records if r.levelname == "ERROR"] == []
+
+
+TODAY_CLOSES = {NOW.date(): 1.0}
+
+
+def test_a_coin_with_todays_close_is_not_fetched() -> None:
+    histories = {"bitcoin": TODAY_CLOSES}
+
+    assert histories_to_fetch(["bitcoin"], histories, {}, {}, NOW) == []
+
+
+@pytest.mark.parametrize("histories", [{}, {"bitcoin": {}}, {"bitcoin": OLD_CLOSES}])
+def test_a_coin_never_tried_and_without_todays_close_is_fetched(
+    histories: dict[str, dict[date, float]],
+) -> None:
+    assert histories_to_fetch(["bitcoin"], histories, {}, {}, NOW) == ["bitcoin"]
+
+
+@pytest.mark.parametrize(
+    ("failures", "wait_hours"),
+    [(1, 1), (2, 2), (3, 4), (4, 8), (5, 16), (6, 24)],
+)
+def test_after_failures_the_coin_is_fetched_only_when_the_wait_ends(
+    failures: int, wait_hours: int
+) -> None:
+    end = NOW + timedelta(hours=wait_hours)
+
+    def due(now: datetime) -> list[str]:
+        return histories_to_fetch(
+            ["bitcoin"], {}, {"bitcoin": NOW}, {"bitcoin": failures}, now
+        )
+
+    assert due(end - timedelta(seconds=1)) == []
+    assert due(end) == ["bitcoin"]
+
+
+LAST_NIGHT = datetime(2026, 12, 30, 23, 0, tzinfo=UTC)
+AFTER_MIDNIGHT = datetime(2026, 12, 31, 0, 5, tzinfo=UTC)
+
+
+def test_without_failures_the_day_change_fetches_the_coin_at_once() -> None:
+    due = histories_to_fetch(
+        ["bitcoin"],
+        {"bitcoin": {LAST_NIGHT.date(): 1.0}},
+        {"bitcoin": LAST_NIGHT},
+        {},
+        AFTER_MIDNIGHT,
+    )
+
+    assert due == ["bitcoin"]
+
+
+def test_the_day_change_does_not_cancel_a_pending_wait() -> None:
+    due = histories_to_fetch(
+        ["bitcoin"],
+        {},
+        {"bitcoin": LAST_NIGHT},
+        {"bitcoin": 3},
+        AFTER_MIDNIGHT,
+    )
+
+    assert due == []
+
+
+@pytest.mark.parametrize("offset_hours", [-3, 3])
+def test_todays_date_is_the_utc_one(offset_hours: int) -> None:
+    zone = timezone(timedelta(hours=offset_hours))
+    hour = 1 if offset_hours < 0 else 23
+    utc_now = datetime(2026, 12, 31, hour, 0, tzinfo=UTC)
+    now = utc_now.astimezone(zone)
+    assert now.date() != utc_now.date()
+
+    with_utc_date = {"bitcoin": {utc_now.date(): 1.0}}
+    with_local_date = {"bitcoin": {now.date(): 1.0}}
+
+    assert histories_to_fetch(["bitcoin"], with_utc_date, {}, {}, now) == []
+    assert histories_to_fetch(["bitcoin"], with_local_date, {}, {}, now) == ["bitcoin"]
+
+
+def test_the_output_keeps_the_order_and_drops_repeated_ids() -> None:
+    coin_ids = ["solana", "bitcoin", "tether", "solana", "ethereum", "ethereum"]
+
+    due = histories_to_fetch(
+        coin_ids,
+        {"bitcoin": TODAY_CLOSES},
+        {"tether": NOW, "ethereum": LAST_NIGHT},
+        {"tether": 1, "ethereum": 1},
+        NOW,
+    )
+
+    assert due == ["solana", "ethereum"]
