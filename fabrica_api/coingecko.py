@@ -1,6 +1,7 @@
-"""Cliente do CoinGecko: busca o top 100 e os ids das stablecoins."""
+"""Cliente do CoinGecko: top 100, ids das stablecoins e histórico diário."""
 
 from collections.abc import Awaitable, Callable
+from datetime import date
 
 import httpx2
 from pydantic import SecretStr
@@ -9,6 +10,7 @@ from fabrica_api.coins import (
     Coin,
     MarketsFormatError,
     parse_coin_ids,
+    parse_daily_closes,
     parse_markets,
 )
 
@@ -26,6 +28,8 @@ _STABLECOINS_PARAMS = {
     "per_page": "250",
     "page": "1",
 }
+_CHART_URL = "https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
+_CHART_PARAMS = {"vs_currency": "usd", "days": "91", "interval": "daily"}
 # Espera padrão, em segundos, antes de cada nova tentativa. São no máximo
 # 3 tentativas: a primeira mais uma para cada espera.
 _RETRY_DELAYS = (2.0, 4.0)
@@ -54,7 +58,9 @@ async def fetch_top_markets(
 
     Levanta o erro da última tentativa feita.
     """
-    body = await _fetch_markets(client, api_key, sleep, _MARKETS_PARAMS, "top 100")
+    body = await _fetch_with_retry(
+        client, api_key, sleep, _MARKETS_URL, _MARKETS_PARAMS, "top 100"
+    )
     return parse_markets(body)
 
 
@@ -67,8 +73,8 @@ async def fetch_stablecoin_ids(
 
     O erro de formato já sai com o prefixo "stablecoins:".
     """
-    body = await _fetch_markets(
-        client, api_key, sleep, _STABLECOINS_PARAMS, "stablecoins"
+    body = await _fetch_with_retry(
+        client, api_key, sleep, _MARKETS_URL, _STABLECOINS_PARAMS, "stablecoins"
     )
     try:
         return parse_coin_ids(body)
@@ -76,34 +82,55 @@ async def fetch_stablecoin_ids(
         raise MarketsFormatError(f"stablecoins: {error}") from None
 
 
-async def _fetch_markets(
+async def fetch_daily_closes(
     client: httpx2.AsyncClient,
     api_key: SecretStr,
     sleep: Callable[[float], Awaitable[None]],
+    coin_id: str,
+) -> dict[date, float]:
+    """Busca os fechamentos diários de uma moeda, com as mesmas repetições.
+
+    O erro de formato já sai com o prefixo "histórico {id}:".
+    """
+    label = f"histórico {coin_id}"
+    url = _CHART_URL.format(coin_id=coin_id)
+    body = await _fetch_with_retry(client, api_key, sleep, url, _CHART_PARAMS, label)
+    try:
+        return parse_daily_closes(body)
+    except MarketsFormatError as error:
+        raise MarketsFormatError(f"{label}: {error}") from None
+
+
+async def _fetch_with_retry(
+    client: httpx2.AsyncClient,
+    api_key: SecretStr,
+    sleep: Callable[[float], Awaitable[None]],
+    url: str,
     params: dict[str, str],
     label: str,
 ) -> bytes:
-    """GET em /coins/markets com repetição; `label` abre as mensagens de erro."""
+    """GET com repetição; `label` abre as mensagens de erro."""
     for default_delay in _RETRY_DELAYS:
         try:
-            return await _fetch_once(client, api_key, params, label)
+            return await _fetch_once(client, api_key, url, params, label)
         except _TransientError as error:
             delay = default_delay if error.retry_after is None else error.retry_after
             if delay > _MAX_RETRY_AFTER:
                 raise
         await sleep(delay)
-    return await _fetch_once(client, api_key, params, label)
+    return await _fetch_once(client, api_key, url, params, label)
 
 
 async def _fetch_once(
     client: httpx2.AsyncClient,
     api_key: SecretStr,
+    url: str,
     params: dict[str, str],
     label: str,
 ) -> bytes:
     try:
         response = await client.get(
-            _MARKETS_URL,
+            url,
             params=params,
             headers={"x-cg-demo-api-key": api_key.get_secret_value()},
             # A chave não pode seguir para outro endereço.

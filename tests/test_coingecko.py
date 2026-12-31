@@ -1,6 +1,7 @@
 import json
 import traceback
 from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 
 import httpx2
 import pytest
@@ -8,6 +9,7 @@ from pydantic import SecretStr
 
 from fabrica_api.coingecko import (
     CoinGeckoError,
+    fetch_daily_closes,
     fetch_stablecoin_ids,
     fetch_top_markets,
 )
@@ -492,3 +494,118 @@ async def test_stablecoins_body_out_of_format_is_refused_once(
     shown = "".join(traceback.format_exception(caught.value))
     assert "valor-recebido" not in shown
     assert "987654321" not in shown
+
+
+def millis(moment: datetime) -> int:
+    return int(moment.timestamp()) * 1000
+
+
+LAST_DAY = datetime(2026, 12, 31, tzinfo=UTC)
+DAYS = [LAST_DAY - timedelta(days=back) for back in range(90, -1, -1)]
+CHART = {
+    "prices": [[millis(day), 100.0 + index] for index, day in enumerate(DAYS)]
+    + [[millis(LAST_DAY.replace(hour=15, minute=30)), 999.0]],
+    "market_caps": [[millis(LAST_DAY), None]],
+    "total_volumes": "qualquer",
+}
+
+
+def chart_ok() -> httpx2.Response:
+    return httpx2.Response(200, json=CHART)
+
+
+async def fetch_closes(
+    handler: Handler, sleep: FakeSleep | None = None
+) -> dict[date, float]:
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler), follow_redirects=True
+    ) as client:
+        return await fetch_daily_closes(client, KEY, sleep or FakeSleep(), "bitcoin")
+
+
+@pytest.mark.anyio
+async def test_history_makes_one_request_with_the_key_only_in_the_header() -> None:
+    script = Script(chart_ok())
+
+    await fetch_closes(script)
+
+    (request,) = script.requests
+    assert request.method == "GET"
+    assert str(request.url.copy_with(query=None)) == (
+        "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart"
+    )
+    assert sorted(request.url.params.multi_items()) == [
+        ("days", "91"),
+        ("interval", "daily"),
+        ("vs_currency", "usd"),
+    ]
+    assert request.headers["x-cg-demo-api-key"] == "chave-falsa"
+    assert "chave-falsa" not in str(request.url)
+
+
+@pytest.mark.anyio
+async def test_history_keeps_the_midnight_points_including_the_current_day() -> None:
+    closes = await fetch_closes(Script(chart_ok()))
+
+    assert list(closes) == [day.date() for day in DAYS]
+    assert len(closes) == 91
+    assert closes[date(2026, 12, 31)] == 190.0
+
+
+@pytest.mark.anyio
+async def test_history_is_retried_after_a_429() -> None:
+    script, sleep = Script(error(429), chart_ok()), FakeSleep()
+
+    assert len(await fetch_closes(script, sleep)) == 91
+    assert sleep.waits == [2]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("status", "attempts"), [(500, 3), (401, 1), (302, 1)])
+async def test_history_error_status(status: int, attempts: int) -> None:
+    script = Script(error(status))
+
+    with pytest.raises(CoinGeckoError) as caught:
+        await fetch_closes(script)
+
+    assert str(caught.value) == f"histórico bitcoin: HTTP {status}"
+    assert len(script.requests) == attempts
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "body",
+    [
+        "valor-recebido",
+        '["valor-recebido"]',
+        '{"error": "valor-recebido"}',
+        '{"prices": "valor-recebido"}',
+        '{"prices": ["valor-recebido"]}',
+        '{"prices": [[987654321]]}',
+        '{"prices": [[987654321, 1.0, 2.0]]}',
+        '{"prices": [[987654321.5, 1.0]]}',
+        '{"prices": [["987654321", 1.0]]}',
+        '{"prices": [[null, 987654321]]}',
+        '{"prices": [[-987654321, 1.0]]}',
+        '{"prices": [[253402300800000, 987654321]]}',
+        '{"prices": [[987654321, null]]}',
+        '{"prices": [[987654321, "1.0"]]}',
+        '{"prices": [[987654321, NaN]]}',
+        '{"prices": [[987654321, Infinity]]}',
+        '{"prices": [[987654321, 0]]}',
+        '{"prices": [[0, 1.0], [987654321, -1.0]]}',
+    ],
+)
+async def test_history_body_out_of_format_is_refused_once(body: str) -> None:
+    script, sleep = Script(httpx2.Response(200, text=body), chart_ok()), FakeSleep()
+
+    with pytest.raises(MarketsFormatError) as caught:
+        await fetch_closes(script, sleep)
+
+    assert str(caught.value) == "histórico bitcoin: resposta fora do formato"
+    assert len(script.requests) == 1
+    assert sleep.waits == []
+    shown = "".join(traceback.format_exception(caught.value))
+    assert "valor-recebido" not in shown
+    assert "987654321" not in shown
+    assert "253402300800000" not in shown

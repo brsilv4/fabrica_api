@@ -1,6 +1,14 @@
-"""Moedas do top 100: modelo e leitura da resposta de /coins/markets do CoinGecko."""
+"""Moedas: modelos e leitura das respostas do CoinGecko (markets e market_chart)."""
+
+from datetime import date, timedelta
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+
+_EPOCH = date(1970, 1, 1)
+_DAY_MS = 86_400_000
+# 9999-12-31 23:59:59.999 UTC, em milissegundos.
+_MAX_INSTANT_MS = 253_402_300_799_999
 
 
 class Coin(BaseModel):
@@ -28,8 +36,24 @@ class _CoinId(BaseModel):
     id: str
 
 
+class _MarketChart(BaseModel):
+    """Só os preços, em pares (instante em ms, preço); o resto é ignorado."""
+
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+    prices: list[
+        tuple[
+            Annotated[int, Field(ge=0, le=_MAX_INSTANT_MS)],
+            Annotated[float, Field(gt=0)],
+        ]
+    ]
+
+
 class MarketsFormatError(ValueError):
-    """Resposta de /coins/markets fora do formato. A mensagem pode sair em /health."""
+    """Resposta do CoinGecko (markets ou histórico) fora do formato.
+
+    A mensagem pode sair em /health.
+    """
 
 
 _MARKETS = TypeAdapter(list[Coin])
@@ -52,6 +76,20 @@ def parse_coin_ids(body: str | bytes) -> set[str]:
     except ValidationError as error:
         # `from None`: o texto do ValidationError repete o valor recebido.
         raise MarketsFormatError(_describe(error)) from None
+
+
+def parse_daily_closes(body: str | bytes) -> dict[date, float]:
+    """Fechamentos diários: só os pontos às 00:00 UTC; um item ruim recusa tudo."""
+    try:
+        chart = _MarketChart.model_validate_json(body)
+    except ValidationError:
+        # `from None`: o texto do ValidationError repete o valor recebido.
+        raise MarketsFormatError("resposta fora do formato") from None
+    return {
+        _EPOCH + timedelta(days=instant // _DAY_MS): price
+        for instant, price in chart.prices
+        if instant % _DAY_MS == 0
+    }
 
 
 def _describe(error: ValidationError) -> str:
