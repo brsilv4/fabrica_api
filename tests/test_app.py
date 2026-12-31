@@ -22,6 +22,8 @@ NOW = datetime(2026, 12, 31, 12, 5, tzinfo=UTC)
 WAITING = "Aguardando a primeira coleta do top 100."
 # Limite de segurança para um teste quebrado não travar; não é uma espera.
 TIMEOUT = 5.0
+# Esperas entre as tentativas de uma mesma coleta.
+RETRY_WAITS = (2, 4)
 
 BODY = json.dumps(
     [
@@ -77,11 +79,30 @@ class Clients:
 
 
 class FakeSleep:
-    def __init__(self) -> None:
+    """Repetições retornam na hora; a espera do intervalo bloqueia até o cancelamento.
+
+    As primeiras `released` esperas do intervalo também retornam na hora.
+    """
+
+    def __init__(self, released: int = 0) -> None:
+        self.released = released
         self.waits: list[float] = []
+        self.blocked = threading.Event()
+        self.cancelled = threading.Event()
 
     async def __call__(self, seconds: float) -> None:
         self.waits.append(seconds)
+        if seconds in RETRY_WAITS:
+            return
+        if self.released:
+            self.released -= 1
+            return
+        self.blocked.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
 
 
 def build_app(
@@ -146,14 +167,48 @@ def test_startup_does_not_wait_and_shutdown_cancels_the_collection() -> None:
 
 def test_without_key_no_client_is_created() -> None:
     clients = Clients(lambda request: httpx2.Response(200, text=BODY))
+    sleep = FakeSleep()
+    app = build_app(CollectionState(), clients, Settings(), sleep)
 
-    with TestClient(build_app(CollectionState(), clients, Settings())) as client:
+    with TestClient(app) as client:
         body = client.get("/health").json()
 
     assert body["reason"] == (
         "Chave ausente: defina a variável COINGECKO_API_KEY e reinicie."
     )
     assert clients.created == []
+    assert sleep.waits == []
+
+
+def test_the_collection_repeats_after_the_configured_interval() -> None:
+    requests: list[httpx2.Request] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, text=BODY)
+
+    settings = Settings(api_key=SecretStr("chave-falsa"), refresh_seconds=600)
+    sleep = FakeSleep(released=1)
+    app = build_app(CollectionState(), Clients(reply), settings, sleep)
+
+    with TestClient(app):
+        assert sleep.blocked.wait(TIMEOUT)
+
+    assert sleep.waits == [600, 600]
+    assert len(requests) == 2
+
+
+def test_shutdown_during_the_interval_cancels_the_wait_and_closes_the_client() -> None:
+    clients = Clients(lambda request: httpx2.Response(200, text=BODY))
+    sleep = FakeSleep()
+
+    with TestClient(build_app(CollectionState(), clients, sleep=sleep)):
+        assert sleep.blocked.wait(TIMEOUT)
+        assert not sleep.cancelled.is_set()
+        assert not clients.all_closed
+
+    assert sleep.cancelled.is_set()
+    assert clients.all_closed
 
 
 def test_a_transient_failure_is_retried_with_the_injected_sleep() -> None:
@@ -162,10 +217,10 @@ def test_a_transient_failure_is_retried_with_the_injected_sleep() -> None:
     state, sleep = WatchedState(), FakeSleep()
 
     with TestClient(build_app(state, clients, sleep=sleep)) as client:
-        assert state.collected.wait(TIMEOUT)
+        assert sleep.blocked.wait(TIMEOUT)
         body = client.get("/health").json()
 
-    assert sleep.waits == [2]
+    assert sleep.waits == [2, 300]
     assert body["status"] == "ok"
     assert body["last_error"] is None
 

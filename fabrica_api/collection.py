@@ -34,3 +34,20 @@ async def collect_top_markets(
         state.markets_at = clock()
         state.markets = markets
         state.last_error = None
+
+
+async def refresh_top_markets(
+    state: CollectionState,
+    client: httpx2.AsyncClient,
+    api_key: SecretStr,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], Awaitable[None]],
+    refresh_seconds: float,
+) -> None:
+    """Coleta o top 100 repetidamente, até ser cancelado.
+
+    O intervalo conta do fim de uma coleta. Uma exceção inesperada encerra o laço.
+    """
+    while True:
+        await collect_top_markets(state, client, api_key, clock, sleep)
+        await sleep(refresh_seconds)
