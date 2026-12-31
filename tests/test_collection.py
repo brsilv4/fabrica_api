@@ -1,7 +1,8 @@
+import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import httpx2
 import pytest
@@ -9,6 +10,7 @@ from pydantic import SecretStr
 
 from fabrica_api.coins import Coin
 from fabrica_api.collection import (
+    collect_histories,
     collect_stablecoins,
     collect_top_markets,
     refresh_top_markets,
@@ -377,3 +379,184 @@ async def test_top_markets_success_keeps_the_stablecoins_error() -> None:
 
     assert state.last_error is None
     assert state.stablecoins_error == "stablecoins: tempo esgotado"
+
+
+DAY = date(2026, 12, 30)
+DAY_MS = 86_400_000
+OLD_CLOSES = {date(2026, 12, 29): 1.0}
+THREE = ["bitcoin", "ethereum", "solana"]
+
+
+def chart(price: float) -> str:
+    instant = (DAY - date(1970, 1, 1)).days * DAY_MS
+    return json.dumps({"prices": [[instant, price]]})
+
+
+class Charts:
+    """Responde o gráfico de cada moeda; `failures` troca status e corpo."""
+
+    def __init__(self, failures: dict[str, tuple[int, str]] | None = None) -> None:
+        self.failures = failures or {}
+        self.asked: list[str] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        coin_id = request.url.path.split("/")[-2]
+        self.asked.append(coin_id)
+        status, body = self.failures.get(coin_id, (200, chart(len(coin_id))))
+        return httpx2.Response(status, text=body)
+
+
+def state_with_histories() -> CollectionState:
+    return CollectionState(
+        histories={"ethereum": OLD_CLOSES, "tether": OLD_CLOSES},
+        histories_at=BEFORE,
+        history_errors={"tether": "histórico tether: HTTP 503"},
+        last_error="top 100: falha de rede",
+        stablecoins_error="stablecoins: tempo esgotado",
+    )
+
+
+async def collect_history(
+    state: CollectionState,
+    handler: Handler,
+    coin_ids: list[str],
+    clock: Callable[[], datetime] = lambda: NOW,
+) -> None:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        await collect_histories(state, client, KEY, clock, FakeSleep(), coin_ids)
+        assert not client.is_closed
+
+
+@pytest.mark.anyio
+async def test_histories_are_fetched_in_order_and_timed_after_each_success() -> None:
+    state, charts = CollectionState(), Charts()
+    times = [datetime(2026, 12, 31, 12, minute, tzinfo=UTC) for minute in (1, 2, 3)]
+    readings = iter(times)
+    requests_at_reading: list[int] = []
+
+    def clock() -> datetime:
+        requests_at_reading.append(len(charts.asked))
+        return next(readings)
+
+    await collect_history(state, charts, THREE, clock)
+
+    assert charts.asked == THREE
+    assert requests_at_reading == [1, 2, 3]
+    assert state == CollectionState(
+        histories={
+            "bitcoin": {DAY: 7.0},
+            "ethereum": {DAY: 8.0},
+            "solana": {DAY: 6.0},
+        },
+        histories_at=times[-1],
+    )
+
+
+@pytest.mark.anyio
+async def test_a_single_history_leaves_the_other_coins_untouched() -> None:
+    state, charts = state_with_histories(), Charts()
+
+    await collect_history(state, charts, ["solana"])
+
+    expected = state_with_histories()
+    expected.histories["solana"] = {DAY: 6.0}
+    expected.histories_at = NOW
+    assert charts.asked == ["solana"]
+    assert state == expected
+
+
+@pytest.mark.anyio
+async def test_no_coins_means_no_request_and_no_change() -> None:
+    state, charts = state_with_histories(), Charts()
+
+    await collect_history(state, charts, [])
+
+    assert charts.asked == []
+    assert state == state_with_histories()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "body", "message"),
+    [
+        (503, "", "histórico ethereum: HTTP 503"),
+        (200, '{"error": "x"}', "histórico ethereum: resposta fora do formato"),
+        (200, '{"prices": []}', "histórico ethereum: sem fechamentos"),
+    ],
+)
+async def test_a_failed_history_keeps_the_previous_one_and_the_others_go_on(
+    status: int, body: str, message: str
+) -> None:
+    state = state_with_histories()
+
+    await collect_history(state, Charts({"ethereum": (status, body)}), THREE)
+
+    assert state.histories == {
+        "bitcoin": {DAY: 7.0},
+        "ethereum": OLD_CLOSES,
+        "solana": {DAY: 6.0},
+        "tether": OLD_CLOSES,
+    }
+    assert state.history_errors == {
+        "ethereum": message,
+        "tether": "histórico tether: HTTP 503",
+    }
+
+
+@pytest.mark.anyio
+async def test_a_successful_history_clears_the_error_of_the_coin() -> None:
+    state = state_with_histories()
+
+    await collect_history(state, Charts(), ["tether"])
+
+    assert state.history_errors == {}
+
+
+@pytest.mark.anyio
+async def test_when_every_history_fails_data_and_time_stay() -> None:
+    state = state_with_histories()
+
+    await collect_history(state, Replies(401), THREE)
+
+    assert state.histories == state_with_histories().histories
+    assert state.histories_at == BEFORE
+    assert set(state.history_errors) == {*THREE, "tether"}
+
+
+@pytest.mark.anyio
+async def test_an_unexpected_history_exception_is_recorded_and_logged_safely(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state, charts = CollectionState(), Charts()
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        if "/ethereum/" in request.url.path:
+            raise RuntimeError("falha com chave-falsa")
+        return charts(request)
+
+    await collect_history(state, reply, THREE)
+
+    assert list(state.histories) == ["bitcoin", "solana"]
+    assert state.history_errors == {"ethereum": "histórico ethereum: erro inesperado"}
+    (record,) = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert "RuntimeError" in record.getMessage()
+    assert "histórico ethereum" in record.getMessage()
+    assert record.exc_info is None
+    assert "chave-falsa" not in caplog.text
+    assert all("chave-falsa" not in repr(vars(r)) for r in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_cancellation_stops_the_history_collection() -> None:
+    state = CollectionState()
+    asked: list[httpx2.Request] = []
+
+    def cancel(request: httpx2.Request) -> httpx2.Response:
+        asked.append(request)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await collect_history(state, cancel, THREE)
+
+    assert len(asked) == 1
+    assert state == CollectionState()
