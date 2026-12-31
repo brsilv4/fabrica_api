@@ -12,6 +12,14 @@ após o intervalo. Isso vale também para um erro inesperado: `last_error` fica
 `top 100: erro inesperado` e o log (stderr) traz o tipo da exceção e a pilha, sem a
 mensagem.
 
+As stablecoins são coletadas em outra tarefa, independente da do top 100: logo na
+subida e depois uma vez por dia, sem usar `REFRESH_SECONDS`. Após uma falha, a nova
+tentativa vem em 1 h, dobrando até 24 h, e os dados anteriores são mantidos. O horário
+da última coleta sai em `last_collections.stablecoins` no `/health`, e o erro em
+`last_error`, como `stablecoins: …` (depois do erro do top 100, separados por `; `), sem
+mudar o `status`. Depois da primeira coleta bem-sucedida, `is_stablecoin` em `/coins`
+passa de `null` a `true` ou `false`.
+
 ## Instalar
 
 Requer Python 3.14.

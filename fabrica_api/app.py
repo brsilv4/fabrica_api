@@ -10,7 +10,7 @@ import httpx2
 from fastapi import FastAPI, HTTPException
 
 from fabrica_api.coins_response import CoinsResponse, build_coins
-from fabrica_api.collection import refresh_top_markets
+from fabrica_api.collection import refresh_stablecoins, refresh_top_markets
 from fabrica_api.config import Settings
 from fabrica_api.health import Health, build_health, unavailable_reason
 from fabrica_api.state import CollectionState
@@ -33,21 +33,29 @@ def create_app(
             yield
             return
         async with client_factory() as client:
-            # Em tarefa de fundo: a subida não espera a coleta.
-            task = asyncio.create_task(
-                refresh_top_markets(
-                    state, client, api_key, clock, sleep, settings.refresh_seconds
-                )
-            )
+            # Em tarefas de fundo: a subida não espera as coletas. Sem TaskGroup,
+            # que cancelaria uma quando a outra falhasse.
+            tasks = [
+                asyncio.create_task(
+                    refresh_top_markets(
+                        state, client, api_key, clock, sleep, settings.refresh_seconds
+                    )
+                ),
+                asyncio.create_task(
+                    refresh_stablecoins(state, client, api_key, clock, sleep)
+                ),
+            ]
             try:
                 yield
             finally:
-                task.cancel()
-                # wait não levanta o CancelledError da tarefa cancelada aqui.
-                await asyncio.wait([task])
-                # O que ainda escapar do laço da coleta reaparece agora.
-                if not task.cancelled():
-                    task.result()
+                for task in tasks:
+                    task.cancel()
+                # wait não levanta o CancelledError das tarefas canceladas aqui.
+                await asyncio.wait(tasks)
+                # O que escapou de um laço reaparece agora; o do top 100 primeiro.
+                for task in tasks:
+                    if not task.cancelled():
+                        task.result()
 
     app = FastAPI(title="fabrica_api", lifespan=lifespan)
 
