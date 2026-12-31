@@ -13,7 +13,11 @@ class CollectionState:
     # Top 100 da última coleta bem-sucedida; None se nunca houve uma.
     markets: list[Coin] | None = None
     markets_at: datetime | None = None
+    # Ids da última coleta bem-sucedida de stablecoins; None se nunca houve uma.
+    stablecoin_ids: set[str] | None = None
     stablecoins_at: datetime | None = None
     histories_at: datetime | None = None
-    # Sai em /health como está: nunca pode conter a chave.
+    # Erros atuais do top 100 e das stablecoins. Saem em /health como estão:
+    # nunca podem conter a chave.
     last_error: str | None = None
+    stablecoins_error: str | None = None
