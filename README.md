@@ -28,8 +28,11 @@ stablecoins. Busca, uma moeda por vez, o histórico do BTC e o das moedas seleci
 para a correlação (as 10 maiores, sem stablecoins nem ids excluídos) que ainda não têm
 o fechamento do dia (UTC). A falha de uma moeda não impede as outras; a nova tentativa
 espera 1 h, dobrando até 24 h, e só acontece quando chega um aviso depois desse prazo.
-Os históricos e os erros deles ficam só em memória e ainda não aparecem em `/health` nem
-em rota alguma.
+Os erros de histórico também saem em `last_error` no `/health`, depois dos do top 100 e
+das stablecoins, em ordem de id e separados por `; `, sem mudar o `status`. A cada
+rodada, são apagados os erros de moedas que saíram da seleção (o do BTC fica sempre). O
+horário da última busca de histórico bem-sucedida sai em `last_collections.histories`.
+Os históricos ficam só em memória: os fechamentos não aparecem em rota alguma.
 
 ## Instalar
 

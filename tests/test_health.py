@@ -117,3 +117,55 @@ def test_a_stablecoins_error_does_not_make_the_service_unavailable() -> None:
 
     assert body["status"] == "ok"
     assert body["reason"] is None
+
+
+@pytest.mark.parametrize(
+    ("history_errors", "expected"),
+    [
+        ({}, None),
+        (
+            {
+                "solana": "histórico solana: sem fechamentos",
+                "bitcoin": "histórico bitcoin: HTTP 500",
+            },
+            "histórico bitcoin: HTTP 500; histórico solana: sem fechamentos",
+        ),
+    ],
+)
+def test_last_error_with_only_history_errors(
+    history_errors: dict[str, str], expected: str | None
+) -> None:
+    state = CollectionState(history_errors=history_errors)
+    client = TestClient(build_app(WITH_KEY, state))
+
+    assert client.get("/health").json()["last_error"] == expected
+
+
+def test_last_error_lists_history_errors_last_and_in_id_order() -> None:
+    state = CollectionState(
+        history_errors={
+            "solana": "histórico solana: sem fechamentos",
+            "bitcoin": "histórico bitcoin: HTTP 500",
+        },
+        stablecoins_error="stablecoins: HTTP 429",
+        last_error="top 100: HTTP 503",
+    )
+    client = TestClient(build_app(WITH_KEY, state))
+
+    assert client.get("/health").json()["last_error"] == (
+        "top 100: HTTP 503; stablecoins: HTTP 429; "
+        "histórico bitcoin: HTTP 500; histórico solana: sem fechamentos"
+    )
+
+
+def test_a_history_error_does_not_make_the_service_unavailable() -> None:
+    state = CollectionState(
+        markets_at=datetime(2026, 12, 31, 12, 5, tzinfo=UTC),
+        history_errors={"bitcoin": "histórico bitcoin: HTTP 500"},
+    )
+    client = TestClient(build_app(WITH_KEY, state))
+
+    body = client.get("/health").json()
+
+    assert body["status"] == "ok"
+    assert body["reason"] is None

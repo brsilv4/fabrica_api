@@ -437,6 +437,8 @@ def test_a_transient_failure_is_retried_with_the_injected_sleep() -> None:
     statuses = iter([503, 200])
 
     def reply(request: httpx2.Request) -> httpx2.Response:
+        if collection_of(request) == HISTORIES:
+            return httpx2.Response(200, text=CHART)
         status = next(statuses) if collection_of(request) == MARKETS else 200
         return httpx2.Response(status, text=BODY)
 
