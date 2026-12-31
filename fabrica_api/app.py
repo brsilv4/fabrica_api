@@ -6,9 +6,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from typing import Annotated, Literal
 
 import httpx2
 from fastapi import FastAPI, HTTPException
+from pydantic import BeforeValidator
 
 from fabrica_api.coins_response import CoinsResponse, build_coins
 from fabrica_api.collection import (
@@ -17,9 +19,19 @@ from fabrica_api.collection import (
     refresh_top_markets,
 )
 from fabrica_api.config import Settings
+from fabrica_api.correlations_reason import correlations_unavailable_reason
+from fabrica_api.correlations_response import (
+    CorrelationsResponse,
+    build_correlations_response,
+)
 from fabrica_api.health import Health, build_health, unavailable_reason
 from fabrica_api.selection import load_excluded_ids
 from fabrica_api.state import CollectionState
+
+
+def _parse_window(text: str) -> object:
+    """A query chega como texto; só "30" e "90" viram inteiro, o resto é recusado."""
+    return {"30": 30, "90": 90}.get(text, text)
 
 
 def create_app(
@@ -89,6 +101,17 @@ def create_app(
         if reason is not None:
             raise HTTPException(status_code=503, detail=reason)
         return build_coins(settings, state, clock())
+
+    @app.get("/correlations")
+    async def correlations(
+        window: Annotated[Literal[30, 90], BeforeValidator(_parse_window)] = 30,
+    ) -> CorrelationsResponse:
+        reason = correlations_unavailable_reason(settings, state)
+        if reason is not None:
+            raise HTTPException(status_code=503, detail=reason)
+        return build_correlations_response(
+            settings, state, excluded_ids, window, clock()
+        )
 
     return app
 

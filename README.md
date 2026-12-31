@@ -4,7 +4,7 @@ API HTTP somente leitura que acompanha as 100 maiores criptomoedas, com dados do
 CoinGecko, e calcula a correlação das 10 maiores com o Bitcoin. A spec completa está
 em [docs/app_spec.md](docs/app_spec.md).
 
-Pronto até aqui: a fundação, com `GET /health`, `GET /coins` e as coletas do top 100,
+Pronto até aqui: a fundação, com `GET /health`, `GET /coins`, `GET /correlations` e as coletas do top 100,
 das stablecoins e dos históricos diários. Com a
 chave definida, o serviço busca o top 100 em segundo plano e `/health` passa a `ok`;
 depois espera `REFRESH_SECONDS` e busca de novo, até ser encerrado. Se uma busca falhar,
@@ -65,6 +65,51 @@ for inválido, o serviço não sobe.
 
 Depois, abra <http://127.0.0.1:8000/health>. A documentação interativa fica em `/docs`.
 Use um processo só (sem `--workers`): o estado fica em memória.
+
+## Correlações
+
+`GET /correlations?window=30` traz a correlação com o Bitcoin das moedas selecionadas
+(as 10 maiores, sem o BTC, as stablecoins e os ids excluídos). `window` é a quantidade de
+retornos diários: `30` (padrão, se omitido) ou `90`. Qualquer outro valor, inclusive
+vazio, dá **422**, no formato de erro do FastAPI, mesmo sem dados. A rota responde só com
+o que está em memória: não chama o CoinGecko.
+
+Campos da resposta:
+
+| Campo | O que é |
+|---|---|
+| `window` | A janela usada, `30` ou `90` |
+| `coins` | As moedas da seleção, na ordem da posição no CoinGecko |
+| `updated_at` | Horário (UTC) da última busca de histórico bem-sucedida |
+| `stale` | `true` se o top 100 tem mais de 3 × `REFRESH_SECONDS`, ou se o histórico tem mais de 3 dias |
+| `attribution` | `Powered by CoinGecko` |
+
+Campos de cada moeda:
+
+| Campo | O que é |
+|---|---|
+| `rank` | Posição no CoinGecko, como em `/coins` |
+| `id`, `symbol`, `name` | Identificação no CoinGecko |
+| `correlation` | Coeficiente de Pearson dos retornos logarítmicos diários, de -1 a 1, ou `null` |
+| `returns_used` | Quantidade de retornos usados no cálculo |
+| `reason` | Por que `correlation` é `null`; `null` quando há correlação |
+
+Uma moeda sem correlação continua na lista, com um destes valores em `reason`:
+
+- `no_history`: o histórico da moeda ainda não foi obtido;
+- `invalid_history`: o histórico tem um fechamento inválido;
+- `insufficient_data`: menos de 80% dos retornos da janela (24 de 30, ou 72 de 90);
+- `zero_variance`: uma das séries não varia na janela.
+
+Sem dados para calcular, a resposta é **503**, com `{"detail": "…"}` e o primeiro motivo
+que valer, nesta ordem:
+
+1. `Chave ausente: defina a variável COINGECKO_API_KEY e reinicie.`
+2. `Aguardando a primeira coleta do top 100.`
+3. `Aguardando a primeira coleta da lista de stablecoins.`
+4. `Aguardando a primeira coleta do histórico do BTC.`
+
+Depois disso, um erro de coleta não gera 503: a rota serve o último dado bom.
 
 ## Testar
 
