@@ -201,6 +201,31 @@ async def collect_histories(
             _log_unexpected(label, error)
 
 
+async def fetch_and_record_histories(
+    state: CollectionState,
+    client: httpx2.AsyncClient,
+    api_key: SecretStr,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], Awaitable[None]],
+    coin_ids: Sequence[str],
+) -> None:
+    """Coleta os históricos e registra cada tentativa, para `histories_to_fetch`.
+
+    Um id por vez, na ordem, sem tirar repetidos. Ao fim de cada busca, grava o
+    horário em `history_attempts`; se o histórico do id não tem o fechamento da data
+    UTC desse horário, soma uma falha em `history_failures`, senão zera. O
+    cancelamento se propaga e a tentativa interrompida não é registrada.
+    """
+    for coin_id in coin_ids:
+        await collect_histories(state, client, api_key, clock, sleep, [coin_id])
+        now = clock()
+        state.history_attempts[coin_id] = now
+        if now.astimezone(UTC).date() in state.histories.get(coin_id, {}):
+            state.history_failures.pop(coin_id, None)
+        else:
+            state.history_failures[coin_id] = state.history_failures.get(coin_id, 0) + 1
+
+
 async def _run_guarded(collection: Awaitable[None], label: str) -> str | None:
     """Aguarda a coleta; se escapar uma exceção, registra e devolve a mensagem.
 
