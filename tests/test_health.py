@@ -79,3 +79,40 @@ def test_app_from_env_uses_the_key_without_exposing_it(
 
     assert response.json()["reason"] == "Aguardando a primeira coleta do top 100."
     assert "chave-falsa" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("markets_error", "stablecoins_error", "expected"),
+    [
+        (None, None, None),
+        ("top 100: HTTP 503", None, "top 100: HTTP 503"),
+        (None, "stablecoins: HTTP 429", "stablecoins: HTTP 429"),
+        (
+            "top 100: HTTP 503",
+            "stablecoins: HTTP 429",
+            "top 100: HTTP 503; stablecoins: HTTP 429",
+        ),
+    ],
+)
+def test_last_error_joins_the_current_errors(
+    markets_error: str | None, stablecoins_error: str | None, expected: str | None
+) -> None:
+    state = CollectionState(
+        last_error=markets_error, stablecoins_error=stablecoins_error
+    )
+    client = TestClient(build_app(WITH_KEY, state))
+
+    assert client.get("/health").json()["last_error"] == expected
+
+
+def test_a_stablecoins_error_does_not_make_the_service_unavailable() -> None:
+    state = CollectionState(
+        markets_at=datetime(2026, 12, 31, 12, 5, tzinfo=UTC),
+        stablecoins_error="stablecoins: HTTP 429",
+    )
+    client = TestClient(build_app(WITH_KEY, state))
+
+    body = client.get("/health").json()
+
+    assert body["status"] == "ok"
+    assert body["reason"] is None

@@ -8,7 +8,11 @@ import pytest
 from pydantic import SecretStr
 
 from fabrica_api.coins import Coin
-from fabrica_api.collection import collect_top_markets, refresh_top_markets
+from fabrica_api.collection import (
+    collect_stablecoins,
+    collect_top_markets,
+    refresh_top_markets,
+)
 from fabrica_api.state import CollectionState
 
 KEY = SecretStr("chave-falsa")
@@ -288,3 +292,88 @@ async def test_an_unexpected_exception_is_logged_without_its_message(
     assert "chave-falsa" not in caplog.text
     assert all("chave-falsa" not in repr(vars(r)) for r in caplog.records)
     assert state.last_error == "top 100: erro inesperado"
+
+
+STABLECOINS_BODY = json.dumps([{"id": "tether"}, {"id": "usd-coin"}])
+
+
+def state_with_stablecoins() -> CollectionState:
+    return CollectionState(
+        stablecoin_ids={"dai"},
+        stablecoins_at=BEFORE,
+        last_error="top 100: falha de rede",
+        stablecoins_error="stablecoins: tempo esgotado",
+    )
+
+
+async def collect_stable(state: CollectionState, handler: Handler) -> None:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        await collect_stablecoins(state, client, KEY, lambda: NOW, FakeSleep())
+        assert not client.is_closed
+
+
+@pytest.mark.anyio
+async def test_stablecoins_success_stores_ids_and_time_and_clears_the_error() -> None:
+    state = state_with_stablecoins()
+
+    await collect_stable(state, Replies(200, body=STABLECOINS_BODY))
+
+    assert state == CollectionState(
+        stablecoin_ids={"tether", "usd-coin"},
+        stablecoins_at=NOW,
+        last_error="top 100: falha de rede",
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "body", "message"),
+    [
+        (503, STABLECOINS_BODY, "stablecoins: HTTP 503"),
+        (401, STABLECOINS_BODY, "stablecoins: HTTP 401"),
+        (200, '{"error": "x"}', "stablecoins: resposta fora do formato"),
+        (200, "[]", "stablecoins: lista vazia"),
+    ],
+)
+async def test_stablecoins_failure_keeps_the_previous_data(
+    status: int, body: str, message: str
+) -> None:
+    state = state_with_stablecoins()
+
+    await collect_stable(state, Replies(status, body=body))
+
+    assert state == replace(state_with_stablecoins(), stablecoins_error=message)
+
+
+@pytest.mark.anyio
+async def test_an_empty_first_stablecoins_list_leaves_no_data() -> None:
+    state = CollectionState()
+
+    await collect_stable(state, Replies(200, body="[]"))
+
+    assert state == CollectionState(stablecoins_error="stablecoins: lista vazia")
+
+
+@pytest.mark.anyio
+async def test_stablecoins_unexpected_exception_propagates_and_changes_nothing() -> (
+    None
+):
+    state = state_with_stablecoins()
+
+    def broken(request: httpx2.Request) -> httpx2.Response:
+        raise RuntimeError("inesperado")
+
+    with pytest.raises(RuntimeError):
+        await collect_stable(state, broken)
+
+    assert state == state_with_stablecoins()
+
+
+@pytest.mark.anyio
+async def test_top_markets_success_keeps_the_stablecoins_error() -> None:
+    state = state_with_stablecoins()
+
+    await collect(state, Replies(200))
+
+    assert state.last_error is None
+    assert state.stablecoins_error == "stablecoins: tempo esgotado"

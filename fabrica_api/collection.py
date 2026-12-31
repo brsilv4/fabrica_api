@@ -8,7 +8,11 @@ from datetime import datetime
 import httpx2
 from pydantic import SecretStr
 
-from fabrica_api.coingecko import CoinGeckoError, fetch_top_markets
+from fabrica_api.coingecko import (
+    CoinGeckoError,
+    fetch_stablecoin_ids,
+    fetch_top_markets,
+)
 from fabrica_api.coins import MarketsFormatError
 from fabrica_api.state import CollectionState
 
@@ -38,6 +42,34 @@ async def collect_top_markets(
         state.markets_at = clock()
         state.markets = markets
         state.last_error = None
+
+
+async def collect_stablecoins(
+    state: CollectionState,
+    client: httpx2.AsyncClient,
+    api_key: SecretStr,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], Awaitable[None]],
+) -> None:
+    """Coleta os ids das stablecoins para o estado; o cliente é de quem chama.
+
+    Numa falha de busca ou de formato, ou com a lista vazia, mantém os dados
+    anteriores e só preenche `stablecoins_error`. Qualquer outra exceção se propaga
+    sem alterar o estado.
+    """
+    try:
+        ids = await fetch_stablecoin_ids(client, api_key, sleep)
+    # As duas mensagens já vêm com o prefixo "stablecoins:".
+    except (CoinGeckoError, MarketsFormatError) as error:
+        state.stablecoins_error = str(error)
+    else:
+        if not ids:
+            state.stablecoins_error = "stablecoins: lista vazia"
+            return
+        # O relógio é lido depois da busca, repetições incluídas.
+        state.stablecoins_at = clock()
+        state.stablecoin_ids = ids
+        state.stablecoins_error = None
 
 
 async def refresh_top_markets(

@@ -32,8 +32,14 @@ def build_health(settings: Settings, state: CollectionState) -> Health:
             stablecoins=state.stablecoins_at,
             histories=state.histories_at,
         ),
-        last_error=state.last_error,
+        last_error=_current_errors(state),
     )
+
+
+def _current_errors(state: CollectionState) -> str | None:
+    """Junta os erros das coletas, o do top 100 primeiro; None se não há nenhum."""
+    errors = (state.last_error, state.stablecoins_error)
+    return "; ".join(error for error in errors if error is not None) or None
 
 
 def unavailable_reason(settings: Settings, state: CollectionState) -> str | None:
