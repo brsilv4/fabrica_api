@@ -12,6 +12,7 @@ from pydantic import SecretStr
 
 from fabrica_api.coingecko import (
     CoinGeckoError,
+    KeyRefusedError,
     fetch_daily_closes,
     fetch_stablecoin_ids,
     fetch_top_markets,
@@ -37,9 +38,15 @@ async def collect_top_markets(
 
     Numa falha de busca ou de formato, mantém os dados anteriores e só preenche
     `last_error`. Qualquer outra exceção se propaga sem alterar o estado.
+
+    A chave recusada (HTTP 401 ou 403) também liga `key_refused`, que só o sucesso
+    desliga; as demais falhas não mexem nela.
     """
     try:
         markets = await fetch_top_markets(client, api_key, sleep)
+    except KeyRefusedError as error:
+        state.key_refused = True
+        state.last_error = str(error)
     except CoinGeckoError as error:
         state.last_error = str(error)
     except MarketsFormatError as error:
@@ -48,6 +55,7 @@ async def collect_top_markets(
         # O relógio é lido depois da busca, repetições incluídas.
         state.markets_at = clock()
         state.markets = markets
+        state.key_refused = False
         state.last_error = None
 
 

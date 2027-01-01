@@ -106,11 +106,18 @@ Sem dados para calcular, a resposta é **503**, com `{"detail": "…"}` e o prim
 que valer, nesta ordem:
 
 1. `Chave ausente: defina a variável COINGECKO_API_KEY e reinicie.`
-2. `Aguardando a primeira coleta do top 100.`
-3. `Aguardando a primeira coleta da lista de stablecoins.`
-4. `Aguardando a primeira coleta do histórico do BTC.`
+2. `Chave recusada pelo CoinGecko: confira a variável COINGECKO_API_KEY e reinicie.`
+3. `Aguardando a primeira coleta do top 100.`
+4. `Aguardando a primeira coleta da lista de stablecoins.`
+5. `Aguardando a primeira coleta do histórico do BTC.`
 
-Depois disso, um erro de coleta não gera 503: a rota serve o último dado bom.
+Os motivos 1, 2 e 3 valem também para `GET /coins`, e em `/health` aparecem em `reason`,
+com `status` `unavailable`. O motivo 2 vale quando a coleta do top 100 recebe HTTP 401
+ou 403, mesmo já havendo dados; eles são mantidos e voltam a ser servidos após uma coleta
+com sucesso. As stablecoins e os históricos não geram esse motivo.
+
+Fora a chave recusada no top 100, depois das primeiras coletas um erro não gera 503: a
+rota serve o último dado bom.
 
 ## Testar
 

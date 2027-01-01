@@ -53,6 +53,11 @@ def unavailable_reason(settings: Settings, state: CollectionState) -> str | None
     """Por que não há dados para servir; None quando há."""
     if settings.api_key is None:
         return "Chave ausente: defina a variável COINGECKO_API_KEY e reinicie."
+    if state.key_refused:
+        return (
+            "Chave recusada pelo CoinGecko: confira a variável COINGECKO_API_KEY "
+            "e reinicie."
+        )
     if state.markets_at is None:
         return "Aguardando a primeira coleta do top 100."
     return None

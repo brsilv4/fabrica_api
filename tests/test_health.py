@@ -169,3 +169,33 @@ def test_a_history_error_does_not_make_the_service_unavailable() -> None:
 
     assert body["status"] == "ok"
     assert body["reason"] is None
+
+
+KEY_REFUSED = (
+    "Chave recusada pelo CoinGecko: confira a variável COINGECKO_API_KEY e reinicie."
+)
+
+
+@pytest.mark.parametrize("markets_at", [None, datetime(2026, 12, 31, tzinfo=UTC)])
+def test_a_refused_key_makes_the_service_unavailable(
+    markets_at: datetime | None,
+) -> None:
+    state = CollectionState(
+        markets_at=markets_at, key_refused=True, last_error="top 100: HTTP 401"
+    )
+    client = TestClient(build_app(WITH_KEY, state))
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "unavailable"
+    assert response.json()["reason"] == KEY_REFUSED
+    assert response.json()["last_error"] == "top 100: HTTP 401"
+
+
+def test_a_missing_key_prevails_over_a_refused_one() -> None:
+    client = TestClient(build_app(Settings(), CollectionState(key_refused=True)))
+
+    assert client.get("/health").json()["reason"] == (
+        "Chave ausente: defina a variável COINGECKO_API_KEY e reinicie."
+    )
