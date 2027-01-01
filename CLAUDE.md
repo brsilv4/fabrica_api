@@ -9,18 +9,16 @@ A fonte da verdade é `docs/app_spec.md`. Leia a seção da sua tarefa antes de 
 **Não altere a spec**: ela só muda por PR aprovado pelo operador. Se a tarefa e a spec
 discordarem, siga a spec e diga isso na resposta.
 
-Pronto: épico 1 (fundação). Coleta, seleção, correlação e `Dockerfile` ainda não
-existem. Ao concluir um épico, atualize esta linha, o mapa abaixo e o README.
+Este guia só traz regras que não mudam a cada entrega. O que existe hoje (módulos,
+funções, rotas, campos) está no código e no README: leia-os, não presuma.
 
-## Mapa
+## Arquivos com regra própria
 
-| Caminho | O que é |
+| Caminho | Regra |
 |---|---|
-| `fabrica_api/app.py` | Monta o FastAPI. `create_app` recebe tudo pronto; `create_app_from_env` é a entrada do uvicorn |
-| `fabrica_api/config.py` | `Settings` e a validação das variáveis de ambiente |
-| `fabrica_api/state.py` | `CollectionState`: o que a coleta escreve e as rotas leem |
-| `fabrica_api/health.py` | Modelos e montagem da resposta de `/health` |
+| `fabrica_api/` | Um módulo por assunto. A rota fica em `app.py` e só delega |
 | `tests/` | Um arquivo de teste por módulo ou rota |
+| `README.md` | Rotas, campos e variáveis de ambiente. Atualize no mesmo commit que os muda |
 | `conftest.py` (raiz) | Trava de rede de todos os testes. Não altere |
 | `pyproject.toml` | Só configuração de ruff, mypy e pytest. Não altere; não há dependências aqui |
 | `requirements*.in` | Dependências diretas, editadas à mão |
@@ -75,8 +73,6 @@ ordem, porque o de desenvolvimento inclui o de execução:
   `--upgrade-package nome` aos dois comandos.
 - Só entram pacotes com wheel: o ambiente não tem compilador.
 
-O cliente HTTP assíncrono de que a coleta precisa (`httpx2`) já está instalado.
-
 ## Convenções
 
 ### Idioma
@@ -86,23 +82,13 @@ usuário, documentação e commits em português.
 
 ### Dependências entram por parâmetro
 
-Nada de estado global nem leitura de ambiente espalhada. `create_app` recebe o que usa,
-e as rotas são funções internas que enxergam esses parâmetros:
-
-```python
-def create_app(settings: Settings, state: CollectionState) -> FastAPI:
-    app = FastAPI(title="fabrica_api")
-
-    @app.get("/health")
-    async def health() -> Health:
-        return build_health(settings, state)
-
-    return app
-```
+Nada de estado global nem leitura de ambiente espalhada. `create_app` recebe tudo o que
+o serviço usa, e as rotas são funções internas que enxergam esses parâmetros. O único
+lugar que lê `os.environ` é `create_app_from_env`.
 
 A rota só delega; a lógica fica em função comum, no módulo do assunto. Relógio, espera
-e cliente HTTP seguem a mesma regra quando chegarem: parâmetros, nunca `datetime.now()`
-ou `asyncio.sleep()` chamados direto no meio da lógica.
+e cliente HTTP também são parâmetros: nunca `datetime.now()` ou `asyncio.sleep()`
+chamados direto no meio da lógica.
 
 ### Configuração
 
@@ -123,7 +109,7 @@ a spec manda subir e explicar em `/health`.
 
 Modelos Pydantic, com o tipo de retorno anotado na rota (é dele que o FastAPI tira o
 esquema). Quando um valor é `null` por um motivo, o motivo vai em um campo ao lado, como
-`reason` em `Health`. Nunca troque `null` por zero ou texto vazio.
+`reason`. Nunca troque `null` por zero ou texto vazio.
 
 ### Datas
 
@@ -138,7 +124,7 @@ e um comentário com a razão.
 
 ### Testes
 
-O nome diz o comportamento (`test_without_key_the_service_is_up_and_explains`).
+O nome diz o comportamento, em inglês, como `test_without_key_the_service_is_up_and_explains`.
 Teste pela borda pública: rota ou função pública, não função com `_`.
 
 ### Escopo
@@ -152,15 +138,8 @@ A trava em `conftest.py` derruba qualquer teste que tente resolver um nome ou ab
 conexão, até em `127.0.0.1`. Não a contorne: se ela disparou, falta substituir algo.
 
 **Rotas:** `TestClient` conversa com a aplicação em memória, sem socket. Monte o estado
-que interessa e chame:
-
-```python
-state = CollectionState()
-client = TestClient(create_app(WITH_KEY, state))
-state.markets_at = datetime(2026, 12, 31, 12, 5, tzinfo=UTC)
-
-assert client.get("/health").json()["status"] == "ok"
-```
+que interessa, crie o app com ele e chame a rota. Os testes de rota que já existem
+mostram como montar o app com cliente, relógio e espera falsos: siga o mais parecido.
 
 **CoinGecko:** use `httpx2.MockTransport`, que troca só o transporte e deixa testar URL,
 cabeçalhos, status e `Retry-After`:
@@ -174,7 +153,7 @@ client = httpx2.AsyncClient(transport=httpx2.MockTransport(reply))
 ```
 
 **Funções assíncronas:** marque com `@pytest.mark.anyio`; o plugin já vem com o `anyio`.
-Não instale `pytest-asyncio`. Exemplo em `tests/test_network_block.py`.
+Não instale `pytest-asyncio`.
 
 **Tempo:** nenhum teste espera de verdade. Injete um relógio e uma espera falsos.
 
@@ -193,15 +172,10 @@ Não instale `pytest-asyncio`. Exemplo em `tests/test_network_block.py`.
   recebida em `create_app`; um `CollectionState` novo não seria visto por elas.
 - **A chave é `SecretStr`.** Só chame `get_secret_value()` ao montar o cabeçalho
   `x-cg-demo-api-key`. Não registre cabeçalhos da requisição em log.
-- **`last_error` sai em `/health` como está.** Escreva uma mensagem própria e curta
-  ("top 100: HTTP 503"), não o texto cru de uma exceção.
+- **Texto de erro que sai em `/health` é escrito por nós.** Mensagem própria e curta
+  ("top 100: HTTP 503"), nunca o texto cru de uma exceção, que pode conter a chave.
 - **`/health` responde 200 mesmo com `unavailable`.** Ele diz a situação dos dados; o
-  503 da spec é para `/coins` e `/correlations`.
-- **`status` ainda não conhece todas as falhas.** Hoje só trata chave ausente e falta da
-  primeira coleta do top 100. A chave recusada pelo CoinGecko (épico 2) precisa entrar
-  em `_unavailable_reason`.
-- **`REFRESH_SECONDS` ainda não é usado por ninguém.** É lido e validado; quem o consome
-  é a coleta periódica do épico 2.
+  503 da spec é para as rotas de dados.
 - **A cota é apertada.** O uso previsto é 9.300 das 10.000 chamadas por mês. Tentativa
   repetida conta; não acrescente chamada que a spec não prevê.
 - **Um processo só.** Com `--workers`, cada processo teria seu estado e sua coleta, e a
