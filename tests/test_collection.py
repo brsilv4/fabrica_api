@@ -1009,6 +1009,39 @@ async def test_the_success_of_an_attempt_is_decided_by_the_utc_date(
 
 
 @pytest.mark.anyio
+async def test_a_failed_fetch_with_todays_close_already_stored_counts_as_success() -> (
+    None
+):
+    state = CollectionState(
+        histories={"bitcoin": TODAY_CLOSES}, history_failures={"bitcoin": 3}
+    )
+
+    await record(state, Replies(401), ["bitcoin"])
+
+    assert state.history_errors["bitcoin"] == "histórico bitcoin: HTTP 401"
+    assert state.histories == {"bitcoin": TODAY_CLOSES}
+    assert state.history_attempts == {"bitcoin": NOW}
+    assert state.history_failures == {}
+
+
+@pytest.mark.anyio
+async def test_a_fetch_that_crosses_the_utc_midnight_is_judged_by_the_new_day() -> None:
+    before_midnight = datetime(2026, 12, 30, 23, 59, tzinfo=UTC)
+    after_midnight = datetime(2026, 12, 31, 0, 1, tzinfo=UTC)
+    state = CollectionState()
+    replies = Replies(200, body=chart_of(DAY))
+
+    def clock() -> datetime:
+        return after_midnight if replies.requests else before_midnight
+
+    await record(state, replies, ["bitcoin"], clock)
+
+    assert state.histories == {"bitcoin": {DAY: 2.0}}
+    assert state.history_attempts == {"bitcoin": after_midnight}
+    assert state.history_failures == {"bitcoin": 1}
+
+
+@pytest.mark.anyio
 async def test_cancellation_keeps_only_the_records_of_the_finished_coins() -> None:
     state, charts = CollectionState(), TodayCharts()
     asked: list[str] = []
