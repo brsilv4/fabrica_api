@@ -27,6 +27,9 @@ class CollectionState:
     history_attempts: dict[str, datetime] = field(default_factory=dict)
     # Tentativas seguidas que terminaram sem o fechamento do dia; ausente é zero.
     history_failures: dict[str, int] = field(default_factory=dict)
+    # O CoinGecko recusou a chave na última coleta do top 100 com resposta
+    # conclusiva (sucesso ou 401/403). Só essa coleta escreve aqui.
+    key_refused: bool = False
     # Erros atuais do top 100 e das stablecoins. Saem em /health como estão:
     # nunca podem conter a chave.
     last_error: str | None = None
