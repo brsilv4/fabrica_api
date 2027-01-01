@@ -544,6 +544,17 @@ async def test_a_single_history_leaves_the_other_coins_untouched() -> None:
 
 
 @pytest.mark.anyio
+async def test_a_new_history_replaces_the_previous_one_of_the_coin() -> None:
+    state = state_with_histories()
+
+    await collect_history(state, Charts(), ["ethereum"])
+
+    # O dicionário inteiro: uma fusão manteria a data antiga.
+    assert state.histories["ethereum"] == {DAY: 8.0}
+    assert state.histories["tether"] == {date(2026, 12, 29): 1.0}
+
+
+@pytest.mark.anyio
 async def test_no_coins_means_no_request_and_no_change() -> None:
     state, charts = state_with_histories(), Charts()
 
