@@ -39,8 +39,8 @@ async def collect_top_markets(
     Numa falha de busca ou de formato, mantém os dados anteriores e só preenche
     `last_error`. Qualquer outra exceção se propaga sem alterar o estado.
 
-    A chave recusada (HTTP 401 ou 403) também liga `key_refused`, que só o sucesso
-    desliga; as demais falhas não mexem nela.
+    A chave recusada (HTTP 401 ou 403, ou com caractere fora do ASCII) também liga
+    `key_refused`, que só o sucesso desliga; as demais falhas não mexem nela.
     """
     try:
         markets = await fetch_top_markets(client, api_key, sleep)

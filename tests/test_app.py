@@ -633,3 +633,36 @@ def test_a_refused_key_answers_503_without_exposing_the_key() -> None:
     assert coins.json() == {"detail": reason}
     assert health.json()["reason"] == reason
     assert "chave-falsa" not in coins.text + health.text
+
+
+def test_a_non_ascii_key_answers_503_without_any_request() -> None:
+    requests: list[httpx2.Request] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, text=BODY)
+
+    settings = Settings(api_key=SecretStr("chave-falsa-é"))
+    state = WatchedState()
+
+    with TestClient(build_app(state, Clients(reply), settings)) as client:
+        assert state.collected.wait(TIMEOUT)
+        assert state.stablecoins_collected.wait(TIMEOUT)
+        health = client.get("/health")
+        coins = client.get("/coins")
+        correlations = client.get("/correlations")
+
+    reason = (
+        "Chave recusada pelo CoinGecko: confira a variável COINGECKO_API_KEY "
+        "e reinicie."
+    )
+    assert health.status_code == 200
+    assert health.json()["status"] == "unavailable"
+    assert health.json()["reason"] == reason
+    assert "top 100: chave com caractere fora do ASCII" in health.json()["last_error"]
+    for response in (coins, correlations):
+        assert response.status_code == 503
+        assert response.json() == {"detail": reason}
+    for response in (health, coins, correlations):
+        assert "chave-falsa" not in response.text
+    assert requests == []

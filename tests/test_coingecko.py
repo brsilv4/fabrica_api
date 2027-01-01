@@ -1,6 +1,6 @@
 import json
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 
 import httpx2
@@ -9,6 +9,7 @@ from pydantic import SecretStr
 
 from fabrica_api.coingecko import (
     CoinGeckoError,
+    KeyRefusedError,
     fetch_daily_closes,
     fetch_stablecoin_ids,
     fetch_top_markets,
@@ -609,3 +610,37 @@ async def test_history_body_out_of_format_is_refused_once(body: str) -> None:
     assert "valor-recebido" not in shown
     assert "987654321" not in shown
     assert "253402300800000" not in shown
+
+
+NON_ASCII_KEY = SecretStr("chave-falsa-é")
+Search = Callable[[httpx2.AsyncClient, FakeSleep], Awaitable[object]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("search", "label"),
+    [
+        (lambda c, s: fetch_top_markets(c, NON_ASCII_KEY, s), "top 100"),
+        (lambda c, s: fetch_stablecoin_ids(c, NON_ASCII_KEY, s), "stablecoins"),
+        (
+            lambda c, s: fetch_daily_closes(c, NON_ASCII_KEY, s, "bitcoin"),
+            "histórico bitcoin",
+        ),
+    ],
+)
+async def test_a_non_ascii_key_is_refused_without_request_or_trace_of_it(
+    search: Search, label: str
+) -> None:
+    script, sleep = Script(ok()), FakeSleep()
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(script)) as client:
+        with pytest.raises(KeyRefusedError) as caught:
+            await search(client, sleep)
+
+    assert str(caught.value) == f"{label}: chave com caractere fora do ASCII"
+    assert script.requests == []
+    assert sleep.waits == []
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    shown = "".join(traceback.format_exception(caught.value))
+    assert "chave-falsa" not in str(caught.value) + repr(caught.value) + shown
