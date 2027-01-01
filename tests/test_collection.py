@@ -155,7 +155,7 @@ async def test_failure_on_the_first_collection_leaves_no_data() -> None:
 
     await collect(state, Replies(401))
 
-    assert state == CollectionState(last_error="top 100: HTTP 401")
+    assert state == CollectionState(key_refused=True, last_error="top 100: HTTP 401")
 
 
 @pytest.mark.anyio
@@ -247,7 +247,8 @@ async def test_the_loop_survives_a_known_failure_and_recovers() -> None:
     first, failed, recovered = snapshots
     assert first.markets is not None
     assert first.markets_at == BEFORE
-    assert failed == replace(first, last_error="top 100: HTTP 401")
+    assert failed == replace(first, key_refused=True, last_error="top 100: HTTP 401")
+    assert not recovered.key_refused
     assert recovered.markets_at == NOW
     assert recovered.markets is not first.markets
     assert recovered.last_error is None
@@ -1407,3 +1408,88 @@ async def test_cancelling_a_round_stops_the_histories_loop(
     assert rounds.started == 1
     assert rounds.running == 0
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def raise_connect_error(request: httpx2.Request) -> httpx2.Response:
+    raise httpx2.ConnectError("sem rede")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_refused_key_is_marked_and_keeps_the_previous_data(
+    status: int,
+) -> None:
+    state = state_with_data()
+
+    await collect(state, Replies(503, status))
+
+    assert state == CollectionState(
+        markets=[OLD_COIN],
+        markets_at=BEFORE,
+        key_refused=True,
+        last_error=f"top 100: HTTP {status}",
+    )
+
+
+@pytest.mark.anyio
+async def test_a_successful_collection_clears_the_refused_key_mark() -> None:
+    state = state_with_data()
+    state.key_refused = True
+
+    await collect(state, Replies(200))
+
+    assert state.key_refused is False
+    assert state.last_error is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marked", [False, True])
+@pytest.mark.parametrize(
+    "handler",
+    [
+        raise_connect_error,
+        Replies(429),
+        Replies(503),
+        Replies(200, body="[{}]"),
+    ],
+    ids=["rede", "429", "503", "formato"],
+)
+async def test_other_failures_do_not_change_the_refused_key_mark(
+    handler: Handler, marked: bool
+) -> None:
+    state = state_with_data()
+    state.key_refused = marked
+
+    await collect(state, handler)
+
+    assert state.key_refused is marked
+    assert state.last_error is not None
+    assert state.last_error.startswith("top 100: ")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marked", [False, True])
+@pytest.mark.parametrize("status", [200, 401, 403])
+async def test_stablecoins_never_change_the_refused_key_mark(
+    status: int, marked: bool
+) -> None:
+    state = CollectionState(key_refused=marked)
+
+    await collect_stable(state, Replies(status, body=STABLECOINS_BODY))
+
+    assert state.key_refused is marked
+    assert (state.stablecoins_error is None) == (status == 200)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marked", [False, True])
+@pytest.mark.parametrize("status", [200, 401, 403])
+async def test_histories_never_change_the_refused_key_mark(
+    status: int, marked: bool
+) -> None:
+    state = CollectionState(key_refused=marked)
+
+    await collect_history(state, Replies(status, body=chart(1.0)), ["bitcoin"])
+
+    assert state.key_refused is marked
+    assert ("bitcoin" in state.history_errors) == (status != 200)

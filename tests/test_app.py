@@ -611,3 +611,25 @@ def test_a_bad_excluded_ids_file_stops_the_startup(
 
     with pytest.raises(ExcludedIdsError, match=message):
         create_app_from_env()
+
+
+def test_a_refused_key_answers_503_without_exposing_the_key() -> None:
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        code = 401 if collection_of(request) == MARKETS else 200
+        return httpx2.Response(code, text=BODY)
+
+    state = WatchedState()
+
+    with TestClient(build_app(state, Clients(reply))) as client:
+        assert state.collected.wait(TIMEOUT)
+        coins = client.get("/coins")
+        health = client.get("/health")
+
+    reason = (
+        "Chave recusada pelo CoinGecko: confira a variável COINGECKO_API_KEY "
+        "e reinicie."
+    )
+    assert coins.status_code == 503
+    assert coins.json() == {"detail": reason}
+    assert health.json()["reason"] == reason
+    assert "chave-falsa" not in coins.text + health.text

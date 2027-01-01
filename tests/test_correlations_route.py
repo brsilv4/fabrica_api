@@ -151,3 +151,27 @@ def test_old_histories_by_the_injected_clock_are_stale() -> None:
     body = make_client(state, now=now).get("/correlations").json()
 
     assert body["stale"] is True
+
+
+def test_a_refused_key_answers_503_in_every_data_route_until_cleared() -> None:
+    state = make_state()
+    state.key_refused = True
+    client = make_client(state)
+    reason = (
+        "Chave recusada pelo CoinGecko: confira a variável COINGECKO_API_KEY "
+        "e reinicie."
+    )
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "unavailable"
+    assert health.json()["reason"] == reason
+    for path in ("/coins", "/correlations"):
+        response = client.get(path)
+        assert response.status_code == 503
+        assert response.json() == {"detail": reason}
+
+    state.key_refused = False
+
+    assert client.get("/coins").status_code == 200
+    assert client.get("/correlations").status_code == 200

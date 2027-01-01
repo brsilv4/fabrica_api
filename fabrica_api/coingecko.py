@@ -41,6 +41,10 @@ class CoinGeckoError(Exception):
     """Falha de rede, tempo ou resposta de erro. A mensagem pode sair em /health."""
 
 
+class KeyRefusedError(CoinGeckoError):
+    """O CoinGecko recusou a chave (HTTP 401 ou 403)."""
+
+
 class _TransientError(CoinGeckoError):
     """Falha passageira, que vale uma nova tentativa."""
 
@@ -146,6 +150,8 @@ async def _fetch_once(
     status = response.status_code
     if status == 429 or 500 <= status <= 599:
         raise _TransientError(f"{label}: HTTP {status}", _retry_after(response))
+    if status in (401, 403):
+        raise KeyRefusedError(f"{label}: HTTP {status}")
     if status != 200:
         raise CoinGeckoError(f"{label}: HTTP {status}")
     return response.content
