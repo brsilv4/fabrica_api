@@ -42,7 +42,7 @@ class CoinGeckoError(Exception):
 
 
 class KeyRefusedError(CoinGeckoError):
-    """O CoinGecko recusou a chave (HTTP 401 ou 403)."""
+    """Chave recusada: HTTP 401 ou 403, ou com caractere fora do ASCII."""
 
 
 class _TransientError(CoinGeckoError):
@@ -132,6 +132,9 @@ async def _fetch_once(
     params: dict[str, str],
     label: str,
 ) -> bytes:
+    # Conferir sem codificar: o UnicodeEncodeError guardaria a chave inteira.
+    if not api_key.get_secret_value().isascii():
+        raise KeyRefusedError(f"{label}: chave com caractere fora do ASCII")
     try:
         response = await client.get(
             url,
